@@ -4,7 +4,7 @@
 // and T3-style project creation (new repo, local folder, Git URL / GitHub clone).
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -17,6 +17,7 @@ import {
   type HostSummary,
   type ProjectFaviconInfo,
   type ProjectIconConfig,
+  type SkillSummary,
   type ThreadIssueRecord,
   type ThreadLifecycleRecord,
 } from "./src/shared";
@@ -115,6 +116,12 @@ const githubRepoSchema = z.object({
   updatedAt: z.string().nullable(),
 });
 
+const skillSummarySchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  origin: z.enum(["project", "user", "cloudroom"]),
+});
+
 const threadIdInput = z.object({ threadId: z.string().trim().min(1) }).strict();
 
 export const t3InboxRpcContract = defineRpcContract({
@@ -127,6 +134,22 @@ export const t3InboxRpcContract = defineRpcContract({
       hosts: z.array(hostSummarySchema),
       projectFavicons: z.array(projectFaviconSchema),
       defaultProjectsRoot: z.string(),
+    }),
+  },
+  lifecycle: {
+    input: z.null(),
+    output: z.object({
+      lifecycle: z.array(lifecycleRowSchema),
+    }),
+  },
+  listSkills: {
+    input: z
+      .object({
+        projectId: z.string().nullable().optional(),
+      })
+      .strict(),
+    output: z.object({
+      skills: z.array(skillSummarySchema),
     }),
   },
   settle: {
@@ -457,6 +480,11 @@ export default async function plugin(room: RoomPluginApi) {
       label: "Default folder for new & cloned projects",
       default: "",
     },
+    replaceDefaultNewThread: {
+      type: "boolean",
+      label: "Replace New thread button & Cmd+N with T3 New Thread",
+      default: true,
+    },
   });
 
   const publish = (reason: string, threadId?: string) => {
@@ -680,41 +708,87 @@ export default async function plugin(room: RoomPluginApi) {
       createdAt: row.created_at,
     }));
 
-  const readHosts = async (): Promise<HostSummary[]> => {
-    try {
-      const hosts = await room.sdk.hosts.list();
-      return hosts.map((host) => {
-        const classified = classifyHostMachine({
-          id: host.id,
-          name: host.name,
-          type: host.type,
-          machineProviderId: host.machineProviderId,
-          platform: host.platform ?? null,
-        });
-        return {
-          id: host.id,
-          name: host.name,
-          kind: classified.kind,
-          isCloud: classified.isCloud,
-          isLocal: classified.isLocal,
-          status: host.status,
-          platform: host.platform ?? null,
-        };
-      });
-    } catch (err) {
-      room.log.warn(`Could not list hosts: ${err instanceof Error ? err.message : String(err)}`);
-      return [];
+  let cachedHosts: HostSummary[] = [];
+  let hostsFetchedAt = 0;
+  let hostsFetchInFlight: Promise<HostSummary[]> | null = null;
+  const HOSTS_CACHE_TTL_MS = 30_000;
+
+  const readHosts = async (force = false): Promise<HostSummary[]> => {
+    const now = Date.now();
+    if (!force && cachedHosts.length > 0 && now - hostsFetchedAt < HOSTS_CACHE_TTL_MS) {
+      return cachedHosts;
     }
+    if (hostsFetchInFlight) return hostsFetchInFlight;
+    const run = (async () => {
+      try {
+        const hosts = await room.sdk.hosts.list();
+        const mapped = hosts.map((host) => {
+          const classified = classifyHostMachine({
+            id: host.id,
+            name: host.name,
+            type: host.type,
+            machineProviderId: host.machineProviderId,
+            platform: host.platform ?? null,
+          });
+          return {
+            id: host.id,
+            name: host.name,
+            kind: classified.kind,
+            isCloud: classified.isCloud,
+            isLocal: classified.isLocal,
+            status: host.status,
+            platform: host.platform ?? null,
+          };
+        });
+        cachedHosts = mapped;
+        hostsFetchedAt = Date.now();
+        return mapped;
+      } catch (err) {
+        room.log.warn(`Could not list hosts: ${err instanceof Error ? err.message : String(err)}`);
+        return cachedHosts;
+      } finally {
+        hostsFetchInFlight = null;
+      }
+    })();
+    hostsFetchInFlight = run;
+    return run;
   };
 
   const faviconCache = new Map<string, { dataUrl: string | null; checkedAt: number }>();
   let faviconScanInFlight: Promise<ProjectFaviconInfo[]> | null = null;
 
+  const probeLocalFaviconFast = (rootPath: string): string | null | undefined => {
+    const cleanRoot = rootPath.replace(/\/+$/u, "");
+    if (!existsSync(cleanRoot)) return undefined;
+    for (const rel of FAVICON_CANDIDATE_PATHS) {
+      const mime = mimeTypeForPath(rel);
+      if (!mime) continue;
+      const fullPath = `${cleanRoot}/${rel}`;
+      if (!existsSync(fullPath)) continue;
+      try {
+        const st = statSync(fullPath);
+        if (!st.isFile() || st.size <= 0 || st.size > MAX_FAVICON_BYTES) continue;
+        const buf = readFileSync(fullPath);
+        if (mime === "image/svg+xml" && !isSafeSvg(buf.toString("utf8"))) continue;
+        return `data:${mime};base64,${buf.toString("base64")}`;
+      } catch {
+        // Try next candidate.
+      }
+    }
+    return null;
+  };
+
   const probeProjectFavicon = async (
     hostId: string,
     rootPath: string,
   ): Promise<string | null> => {
-    for (const rel of FAVICON_CANDIDATE_PATHS) {
+    // Fast path: direct local filesystem stat/read (<0.1ms vs 20 sequential RPCs!).
+    const localResult = probeLocalFaviconFast(rootPath);
+    if (localResult !== undefined) {
+      return localResult;
+    }
+    // Fallback for remote hosts: check top 6 most common paths only.
+    for (const rel of FAVICON_CANDIDATE_PATHS.slice(0, 6)) {
       const mime = mimeTypeForPath(rel);
       if (!mime) continue;
       const fullPath = `${rootPath.replace(/\/+$/u, "")}/${rel}`;
@@ -740,6 +814,12 @@ export default async function plugin(room: RoomPluginApi) {
     return null;
   };
 
+  const getCachedFavicons = (): ProjectFaviconInfo[] =>
+    Array.from(faviconCache.entries()).map(([projectId, entry]) => ({
+      projectId,
+      dataUrl: entry.dataUrl,
+    }));
+
   const scanProjectFavicons = async (force = false): Promise<ProjectFaviconInfo[]> => {
     if (faviconScanInFlight && !force) return faviconScanInFlight;
     const run = (async () => {
@@ -747,6 +827,7 @@ export default async function plugin(room: RoomPluginApi) {
         const projects = await room.sdk.projects.list({ includePersonal: false });
         const now = Date.now();
         const results: ProjectFaviconInfo[] = [];
+        let changed = false;
 
         await Promise.all(
           projects.map(async (project) => {
@@ -759,24 +840,24 @@ export default async function plugin(room: RoomPluginApi) {
               project.sources.find((s) => s.type === "local_path" && s.isDefault) ??
               project.sources.find((s) => s.type === "local_path");
             if (!defaultSource || defaultSource.type !== "local_path") {
+              if (!cached || cached.dataUrl !== null) changed = true;
               faviconCache.set(project.id, { dataUrl: null, checkedAt: now });
               results.push({ projectId: project.id, dataUrl: null });
               return;
             }
             const dataUrl = await probeProjectFavicon(defaultSource.hostId, defaultSource.path);
+            if (!cached || cached.dataUrl !== dataUrl) changed = true;
             faviconCache.set(project.id, { dataUrl, checkedAt: now });
             results.push({ projectId: project.id, dataUrl });
           }),
         );
+        if (changed) publish("metadata");
         return results;
       } catch (err) {
         room.log.warn(
           `Favicon scan skipped: ${err instanceof Error ? err.message : String(err)}`,
         );
-        return Array.from(faviconCache.entries()).map(([projectId, entry]) => ({
-          projectId,
-          dataUrl: entry.dataUrl,
-        }));
+        return getCachedFavicons();
       }
     })();
 
@@ -788,21 +869,171 @@ export default async function plugin(room: RoomPluginApi) {
     }
   };
 
+  // Warm hosts & favicons in background on plugin startup so first bootstrap is <2ms.
+  let metadataRefreshInFlight = false;
+  const triggerBackgroundMetadataRefresh = () => {
+    if (metadataRefreshInFlight) return;
+    metadataRefreshInFlight = true;
+    const prevHostSig = JSON.stringify(cachedHosts);
+    void Promise.all([readHosts(false), scanProjectFavicons(false)])
+      .then(([nextHosts]) => {
+        if (JSON.stringify(nextHosts) !== prevHostSig) {
+          publish("metadata");
+        }
+      })
+      .finally(() => {
+        metadataRefreshInFlight = false;
+      });
+  };
+  triggerBackgroundMetadataRefresh();
+
+  // Cached skills catalog for `$` skills-only popup in composer.
+  const skillsCache = new Map<string, { skills: SkillSummary[]; fetchedAt: number }>();
+  const SKILLS_CACHE_TTL_MS = 60_000;
+
+  const parseSkillFrontmatter = (
+    filePath: string,
+    fallbackName: string,
+    origin: SkillSummary["origin"],
+  ): SkillSummary | null => {
+    try {
+      const raw = readFileSync(filePath, "utf8").slice(0, 2400);
+      const fmMatch = raw.match(/^---\s*\r?\n([\s\S]*?)\r?\n---/);
+      let name = fallbackName;
+      let description = "";
+      if (fmMatch && fmMatch[1]) {
+        const body = fmMatch[1];
+        const nameMatch = body.match(/^name:\s*(.+)$/m);
+        if (nameMatch?.[1]) {
+          name = nameMatch[1].trim().replace(/^["']|["']$/g, "");
+        }
+        const descMatch = body.match(/^description:\s*(.+)$/m);
+        if (descMatch?.[1]) {
+          description = descMatch[1].trim().replace(/^["']|["']$/g, "");
+        }
+      }
+      if (!name) return null;
+      return { name, description, origin };
+    } catch {
+      return null;
+    }
+  };
+
+  const scanSkillsDir = (
+    dirPath: string,
+    origin: SkillSummary["origin"],
+    into: Map<string, SkillSummary>,
+  ) => {
+    if (!existsSync(dirPath)) return;
+    try {
+      for (const entry of readdirSync(dirPath, { withFileTypes: true })) {
+        if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+        if (entry.name.startsWith(".")) continue;
+        const skillMd = join(dirPath, entry.name, "SKILL.md");
+        if (!existsSync(skillMd)) continue;
+        const parsed = parseSkillFrontmatter(skillMd, entry.name, origin);
+        if (parsed && !into.has(parsed.name)) {
+          into.set(parsed.name, parsed);
+        }
+      }
+    } catch {
+      // Ignore unreadable directories.
+    }
+  };
+
+  const findLatestGlobalSkillsDir = (): string | null => {
+    const root = join(homedir(), ".gui-cloudroom", "runtime", "global-skills");
+    if (!existsSync(root)) return null;
+    try {
+      let bestDir: string | null = null;
+      let bestMtime = 0;
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidate = join(root, entry.name, "skills");
+        if (!existsSync(candidate)) continue;
+        const mtime = statSync(candidate).mtimeMs;
+        if (mtime > bestMtime) {
+          bestMtime = mtime;
+          bestDir = candidate;
+        }
+      }
+      return bestDir;
+    } catch {
+      return null;
+    }
+  };
+
+  const listInstalledSkills = async (projectId: string | null): Promise<SkillSummary[]> => {
+    const cacheKey = projectId ?? "__global__";
+    const cached = skillsCache.get(cacheKey);
+    const now = Date.now();
+    if (cached && now - cached.fetchedAt < SKILLS_CACHE_TTL_MS) {
+      return cached.skills;
+    }
+
+    const found = new Map<string, SkillSummary>();
+
+    // 1. Project-local skills (highest priority)
+    if (projectId) {
+      try {
+        const projects = await room.sdk.projects.list({ includePersonal: false });
+        const project = projects.find((p) => p.id === projectId);
+        const localSource = project?.sources.find((s) => s.type === "local_path");
+        if (localSource && localSource.type === "local_path" && existsSync(localSource.path)) {
+          scanSkillsDir(join(localSource.path, ".agents", "skills"), "project", found);
+          scanSkillsDir(join(localSource.path, ".claude", "skills"), "project", found);
+          scanSkillsDir(join(localSource.path, ".codex", "skills"), "project", found);
+        }
+      } catch {
+        // Ignore project lookup errors.
+      }
+    }
+
+    // 2. User skills (~/.agents/skills, ~/.claude/skills, ~/.codex/skills)
+    const home = homedir();
+    scanSkillsDir(join(home, ".agents", "skills"), "user", found);
+    scanSkillsDir(join(home, ".claude", "skills"), "user", found);
+    scanSkillsDir(join(home, ".codex", "skills"), "user", found);
+
+    // 3. Cloudroom global skills
+    const globalDir = findLatestGlobalSkillsDir();
+    if (globalDir) {
+      scanSkillsDir(globalDir, "cloudroom", found);
+    }
+
+    const skills = Array.from(found.values()).sort((a, b) => a.name.localeCompare(b.name));
+    skillsCache.set(cacheKey, { skills, fetchedAt: now });
+    return skills;
+  };
+
   room.rpc.register(t3InboxRpcContract, {
     async bootstrap() {
-      const [hosts, projectFavicons, currentSettings] = await Promise.all([
-        readHosts(),
-        scanProjectFavicons(false),
-        settings.get(),
-      ]);
+      const currentSettings = await settings.get();
+      // Return cached hosts & favicons immediately (<2ms) and refresh stale metadata in background.
+      if (
+        cachedHosts.length === 0 ||
+        Date.now() - hostsFetchedAt >= HOSTS_CACHE_TTL_MS ||
+        faviconCache.size === 0
+      ) {
+        triggerBackgroundMetadataRefresh();
+      }
       return {
         lifecycle: readAllLifecycle(),
         projectIcons: readAllProjectIcons(),
         threadIssues: readAllIssues(),
-        hosts,
-        projectFavicons,
+        hosts: cachedHosts,
+        projectFavicons: getCachedFavicons(),
         defaultProjectsRoot: resolveDefaultProjectsRoot(currentSettings.defaultProjectsRoot),
       };
+    },
+
+    async lifecycle() {
+      return { lifecycle: readAllLifecycle() };
+    },
+
+    async listSkills({ projectId }) {
+      const skills = await listInstalledSkills(projectId ?? null);
+      return { skills };
     },
 
     async settle({ threadId }) {

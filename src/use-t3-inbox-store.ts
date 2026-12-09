@@ -1,8 +1,19 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+// Singleton client store for T3 Inbox state.
+//
+// Performance design:
+// - One shared module-level store across T3InboxSidebar, T3ComposePage, and SettingsSection
+//   (zero duplicate bootstrap RPCs, zero duplicate Map allocations, zero duplicate timers).
+// - Lifecycle-only realtime events call the lightweight `lifecycle` RPC instead of re-fetching
+//   hosts, favicons, and base64 uploaded project images.
+// - Realtime bursts are coalesced behind a 150ms debounce.
+// - `nowMs` only updates on actual snooze wake deadlines (relative timestamps tick in a
+//   lightweight 60s leaf clock so cards never re-render on time ticks).
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import {
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
+  type PluginRpcClient,
 } from "@cloudroom-dev/plugin-sdk/app";
 import type { t3InboxRpcContract } from "../server";
 import {
@@ -17,7 +28,9 @@ import {
   type ThreadLifecycleRecord,
 } from "./shared";
 
-export interface T3InboxStore {
+type InboxRpc = PluginRpcClient<typeof t3InboxRpcContract>;
+
+interface StoreSnapshot {
   loaded: boolean;
   lifecycleById: ReadonlyMap<string, ThreadLifecycleRecord>;
   projectIconsById: ReadonlyMap<string, ProjectIconConfig>;
@@ -28,6 +41,9 @@ export interface T3InboxStore {
   defaultProjectsRoot: string;
   regeneratingTitleIds: ReadonlySet<string>;
   nowMs: number;
+}
+
+export interface T3InboxStore extends StoreSnapshot {
   settle: (threadId: string) => void;
   settleOnPrMerge: (threadId: string) => void;
   unsettle: (threadId: string) => void;
@@ -54,288 +70,316 @@ export interface T3InboxStore {
   refreshFavicons: () => Promise<void>;
 }
 
-export function useT3InboxStore(): T3InboxStore {
-  const rpc = useRpc<typeof t3InboxRpcContract>();
-  const connectionState = useRealtimeConnectionState();
+const LIFECYCLE_ONLY_REASONS = new Set([
+  "settle",
+  "unsettle",
+  "snooze",
+  "unsnooze",
+  "ack-woke",
+  "pr-merged-settle",
+  "auto-settle-pref",
+  "thread-active",
+  "thread-idle",
+  "thread-failed",
+  "interaction-wake",
+  "bulk-settle",
+]);
 
-  const [loaded, setLoaded] = useState(false);
-  const [lifecycleRows, setLifecycleRows] = useState<ThreadLifecycleRecord[]>([]);
-  const [projectIcons, setProjectIcons] = useState<ProjectIconConfig[]>([]);
-  const [threadIssues, setThreadIssues] = useState<ThreadIssueRecord[]>([]);
-  const [hosts, setHosts] = useState<HostSummary[]>([]);
-  const [favicons, setFavicons] = useState<Array<{ projectId: string; dataUrl: string | null }>>([]);
-  const [defaultProjectsRoot, setDefaultProjectsRoot] = useState("");
-  const [regeneratingIds, setRegeneratingIds] = useState<Set<string>>(() => new Set());
-  const [nowMs, setNowMs] = useState(() => Date.now());
+let snapshot: StoreSnapshot = {
+  loaded: false,
+  lifecycleById: new Map(),
+  projectIconsById: new Map(),
+  faviconsByProjectId: new Map(),
+  issuesByThreadId: new Map(),
+  hosts: [],
+  hostsById: new Map(),
+  defaultProjectsRoot: "",
+  regeneratingTitleIds: new Set(),
+  nowMs: Date.now(),
+};
 
-  const refresh = useCallback(() => {
-    void rpc
-      .call("bootstrap", null)
-      .then((res) => {
-        setLifecycleRows(res.lifecycle);
-        setProjectIcons(res.projectIcons);
-        setThreadIssues(res.threadIssues);
-        setHosts(res.hosts);
-        setFavicons(res.projectFavicons);
-        setDefaultProjectsRoot(res.defaultProjectsRoot);
-        setLoaded(true);
-      })
-      .catch(() => {
-        // Keep current optimistic state on transient error.
-      });
-  }, [rpc]);
+const listeners = new Set<() => void>();
+let activeRpc: InboxRpc | null = null;
+let bootstrapRequested = false;
+let pendingRefreshKind: "none" | "lifecycle" | "full" = "none";
+let refreshDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+let wakeDeadlineTimer: ReturnType<typeof setTimeout> | null = null;
 
-  useEffect(() => {
-    refresh();
-  }, [refresh]);
+function emit() {
+  for (const listener of listeners) listener();
+}
 
-  useEffect(() => {
-    if (connectionState === "connected" && loaded) {
-      refresh();
-    }
-  }, [connectionState, loaded, refresh]);
-
-  useRealtime(T3_INBOX_CHANNEL, refresh);
-
-  useEffect(() => {
-    const interval = setInterval(() => setNowMs(Date.now()), 30_000);
-    return () => clearInterval(interval);
-  }, []);
-
-  useEffect(() => {
-    let soonest: number | null = null;
-    for (const row of lifecycleRows) {
-      if (row.snoozedUntil !== null && row.snoozedUntil > nowMs) {
-        if (soonest === null || row.snoozedUntil < soonest) {
-          soonest = row.snoozedUntil;
-        }
+function scheduleNextSnoozeWake() {
+  if (wakeDeadlineTimer !== null) {
+    clearTimeout(wakeDeadlineTimer);
+    wakeDeadlineTimer = null;
+  }
+  if (typeof window === "undefined") return;
+  const now = Date.now();
+  let soonest: number | null = null;
+  for (const row of snapshot.lifecycleById.values()) {
+    if (row.snoozedUntil !== null && row.snoozedUntil > now) {
+      if (soonest === null || row.snoozedUntil < soonest) {
+        soonest = row.snoozedUntil;
       }
     }
-    if (soonest === null) return;
-    const delay = Math.min(Math.max(50, soonest - Date.now() + 100), 24 * 60 * 60 * 1000);
-    const timer = setTimeout(() => setNowMs(Date.now()), delay);
-    return () => clearTimeout(timer);
-  }, [lifecycleRows, nowMs]);
+  }
+  if (soonest === null) return;
+  const delay = Math.min(Math.max(50, soonest - now + 100), 24 * 60 * 60 * 1000);
+  wakeDeadlineTimer = setTimeout(() => {
+    wakeDeadlineTimer = null;
+    snapshot = { ...snapshot, nowMs: Date.now() };
+    emit();
+    scheduleNextSnoozeWake();
+  }, delay);
+}
 
-  const lifecycleById = useMemo(
-    () => new Map(lifecycleRows.map((row) => [row.threadId, row])),
-    [lifecycleRows],
-  );
+function buildIssuesMap(rows: readonly ThreadIssueRecord[]): ReadonlyMap<string, readonly ThreadIssueRecord[]> {
+  const map = new Map<string, ThreadIssueRecord[]>();
+  for (const issue of rows) {
+    const list = map.get(issue.threadId);
+    if (list) list.push(issue);
+    else map.set(issue.threadId, [issue]);
+  }
+  return map;
+}
 
-  const projectIconsById = useMemo(
-    () => new Map(projectIcons.map((icon) => [icon.projectId, icon])),
-    [projectIcons],
-  );
-
-  const faviconsByProjectId = useMemo(
-    () => new Map(favicons.map((entry) => [entry.projectId, entry.dataUrl])),
-    [favicons],
-  );
-
-  const hostsById = useMemo(() => new Map(hosts.map((host) => [host.id, host])), [hosts]);
-
-  const issuesByThreadId = useMemo(() => {
-    const map = new Map<string, ThreadIssueRecord[]>();
-    for (const issue of threadIssues) {
-      const list = map.get(issue.threadId);
-      if (list) list.push(issue);
-      else map.set(issue.threadId, [issue]);
-    }
-    return map;
-  }, [threadIssues]);
-
-  const optimisticUpdateLifecycle = useCallback(
-    (threadId: string, updater: (prev: ThreadLifecycleRecord | undefined) => ThreadLifecycleRecord) => {
-      setLifecycleRows((prev) => {
-        const idx = prev.findIndex((r) => r.threadId === threadId);
-        const nextRow = updater(idx === -1 ? undefined : prev[idx]);
-        if (idx === -1) return [...prev, nextRow];
-        const copy = prev.slice();
-        copy[idx] = nextRow;
-        return copy;
-      });
-    },
-    [],
-  );
-
-  const settle = useCallback(
-    (threadId: string) => {
-      const at = Date.now();
-      optimisticUpdateLifecycle(threadId, (prev) => ({
-        threadId,
-        settledAt: at,
-        snoozedUntil: null,
-        snoozedAt: null,
-        wokeAcknowledgedAt: null,
-        workingStartedAt: prev?.workingStartedAt ?? null,
-        lastCompletedAt: prev?.lastCompletedAt ?? null,
-        autoSettleDisabled: false,
-      }));
-      void rpc.call("settle", { threadId }).catch(refresh);
-    },
-    [optimisticUpdateLifecycle, rpc, refresh],
-  );
-
-  const settleOnPrMerge = useCallback(
-    (threadId: string) => {
-      const at = Date.now();
-      optimisticUpdateLifecycle(threadId, (prev) => {
-        if (prev?.autoSettleDisabled || prev?.settledAt !== null) {
-          return (
-            prev ?? {
-              threadId,
-              settledAt: null,
-              snoozedUntil: null,
-              snoozedAt: null,
-              wokeAcknowledgedAt: null,
-              workingStartedAt: null,
-              lastCompletedAt: null,
-              autoSettleDisabled: false,
-            }
-          );
-        }
-        return {
-          threadId,
-          settledAt: at,
-          snoozedUntil: null,
-          snoozedAt: null,
-          wokeAcknowledgedAt: null,
-          workingStartedAt: prev?.workingStartedAt ?? null,
-          lastCompletedAt: prev?.lastCompletedAt ?? null,
-          autoSettleDisabled: false,
-        };
-      });
-      void rpc.call("settleOnPrMerge", { threadId }).catch(refresh);
-    },
-    [optimisticUpdateLifecycle, rpc, refresh],
-  );
-
-  const unsettle = useCallback(
-    (threadId: string) => {
-      optimisticUpdateLifecycle(threadId, (prev) => ({
-        threadId,
-        settledAt: null,
-        snoozedUntil: prev?.snoozedUntil ?? null,
-        snoozedAt: prev?.snoozedAt ?? null,
-        wokeAcknowledgedAt: prev?.wokeAcknowledgedAt ?? null,
-        workingStartedAt: prev?.workingStartedAt ?? null,
-        lastCompletedAt: Date.now(),
-        autoSettleDisabled: true,
-      }));
-      void rpc.call("unsettle", { threadId }).catch(refresh);
-    },
-    [optimisticUpdateLifecycle, rpc, refresh],
-  );
-
-  const setAutoSettleDisabled = useCallback(
-    (threadId: string, disabled: boolean) => {
-      optimisticUpdateLifecycle(threadId, (prev) => ({
-        threadId,
-        settledAt: disabled ? null : prev?.settledAt ?? null,
-        snoozedUntil: prev?.snoozedUntil ?? null,
-        snoozedAt: prev?.snoozedAt ?? null,
-        wokeAcknowledgedAt: prev?.wokeAcknowledgedAt ?? null,
-        workingStartedAt: prev?.workingStartedAt ?? null,
-        lastCompletedAt: prev?.lastCompletedAt ?? null,
-        autoSettleDisabled: disabled,
-      }));
-      void rpc.call("setAutoSettleDisabled", { threadId, disabled }).catch(refresh);
-    },
-    [optimisticUpdateLifecycle, rpc, refresh],
-  );
-
-  const snooze = useCallback(
-    (threadId: string, snoozedUntil: number) => {
-      const at = Date.now();
-      optimisticUpdateLifecycle(threadId, (prev) => ({
-        threadId,
-        settledAt: null,
-        snoozedUntil,
-        snoozedAt: at,
-        wokeAcknowledgedAt: null,
-        workingStartedAt: prev?.workingStartedAt ?? null,
-        lastCompletedAt: prev?.lastCompletedAt ?? null,
-        autoSettleDisabled: prev?.autoSettleDisabled ?? false,
-      }));
-      void rpc.call("snooze", { threadId, snoozedUntil }).catch(refresh);
-    },
-    [optimisticUpdateLifecycle, rpc, refresh],
-  );
-
-  const unsnooze = useCallback(
-    (threadId: string) => {
-      optimisticUpdateLifecycle(threadId, (prev) => ({
-        threadId,
-        settledAt: null,
-        snoozedUntil: null,
-        snoozedAt: null,
-        wokeAcknowledgedAt: null,
-        workingStartedAt: prev?.workingStartedAt ?? null,
-        lastCompletedAt: Date.now(),
-        autoSettleDisabled: prev?.autoSettleDisabled ?? false,
-      }));
-      void rpc.call("unsnooze", { threadId }).catch(refresh);
-    },
-    [optimisticUpdateLifecycle, rpc, refresh],
-  );
-
-  const acknowledgeWoke = useCallback(
-    (threadId: string, acknowledgedAt?: number) => {
-      const at = acknowledgedAt ?? Date.now();
-      optimisticUpdateLifecycle(threadId, (prev) => ({
-        threadId,
-        settledAt: prev?.settledAt ?? null,
-        snoozedUntil: prev?.snoozedUntil ?? null,
-        snoozedAt: prev?.snoozedAt ?? null,
-        wokeAcknowledgedAt: at,
-        workingStartedAt: prev?.workingStartedAt ?? null,
-        lastCompletedAt: prev?.lastCompletedAt ?? null,
-        autoSettleDisabled: prev?.autoSettleDisabled ?? false,
-      }));
-      void rpc.call("acknowledgeWoke", { threadId, acknowledgedAt: at }).catch(refresh);
-    },
-    [optimisticUpdateLifecycle, rpc, refresh],
-  );
-
-  const regenerateTitle = useCallback(
-    async (threadId: string): Promise<string | null> => {
-      setRegeneratingIds((prev) => {
-        const next = new Set(prev);
-        next.add(threadId);
-        return next;
-      });
-      try {
-        const res = await rpc.call("regenerateTitle", { threadId });
-        return res.title;
-      } catch {
-        return null;
-      } finally {
-        setRegeneratingIds((prev) => {
-          const next = new Set(prev);
-          next.delete(threadId);
-          return next;
-        });
-      }
-    },
-    [rpc],
-  );
-
-  const setProjectIcon = useCallback(
-    (
-      projectId: string,
-      next: { kind: ProjectIconKind; value: string; color: ProjectIconColor | null },
-    ) => {
-      const updated: ProjectIconConfig = {
-        projectId,
-        kind: next.kind,
-        value: next.value,
-        color: next.color,
-        updatedAt: Date.now(),
+function runFullRefresh(rpc: InboxRpc) {
+  void rpc
+    .call("bootstrap", null)
+    .then((res) => {
+      snapshot = {
+        ...snapshot,
+        loaded: true,
+        lifecycleById: new Map(res.lifecycle.map((r) => [r.threadId, r])),
+        projectIconsById: new Map(res.projectIcons.map((i) => [i.projectId, i])),
+        faviconsByProjectId: new Map(res.projectFavicons.map((f) => [f.projectId, f.dataUrl])),
+        issuesByThreadId: buildIssuesMap(res.threadIssues),
+        hosts: res.hosts,
+        hostsById: new Map(res.hosts.map((h) => [h.id, h])),
+        defaultProjectsRoot: res.defaultProjectsRoot,
+        nowMs: Date.now(),
       };
-      setProjectIcons((prev) => {
-        const filtered = prev.filter((item) => item.projectId !== projectId);
-        return [...filtered, updated];
-      });
+      emit();
+      scheduleNextSnoozeWake();
+    })
+    .catch(() => {
+      // Keep optimistic state on transient error.
+    });
+}
+
+function runLifecycleRefresh(rpc: InboxRpc) {
+  void rpc
+    .call("lifecycle", null)
+    .then((res) => {
+      snapshot = {
+        ...snapshot,
+        lifecycleById: new Map(res.lifecycle.map((r) => [r.threadId, r])),
+        nowMs: Date.now(),
+      };
+      emit();
+      scheduleNextSnoozeWake();
+    })
+    .catch(() => {
+      // Keep optimistic state on transient error.
+    });
+}
+
+function scheduleRealtimeRefresh(kind: "lifecycle" | "full") {
+  if (kind === "full") {
+    pendingRefreshKind = "full";
+  } else if (pendingRefreshKind === "none") {
+    pendingRefreshKind = "lifecycle";
+  }
+  if (refreshDebounceTimer !== null) return;
+  refreshDebounceTimer = setTimeout(() => {
+    refreshDebounceTimer = null;
+    const toRun = pendingRefreshKind;
+    pendingRefreshKind = "none";
+    const rpc = activeRpc;
+    if (!rpc) return;
+    if (toRun === "full") runFullRefresh(rpc);
+    else if (toRun === "lifecycle") runLifecycleRefresh(rpc);
+  }, 150);
+}
+
+function optimisticUpdateLifecycle(
+  threadId: string,
+  updater: (prev: ThreadLifecycleRecord | undefined) => ThreadLifecycleRecord,
+) {
+  const nextMap = new Map(snapshot.lifecycleById);
+  nextMap.set(threadId, updater(nextMap.get(threadId)));
+  snapshot = { ...snapshot, lifecycleById: nextMap, nowMs: Date.now() };
+  emit();
+  scheduleNextSnoozeWake();
+}
+
+// Stable action functions (identical reference forever — preserves React.memo across all rows!).
+const stableActions = {
+  settle(threadId: string) {
+    const at = Date.now();
+    optimisticUpdateLifecycle(threadId, (prev) => ({
+      threadId,
+      settledAt: at,
+      snoozedUntil: null,
+      snoozedAt: null,
+      wokeAcknowledgedAt: null,
+      workingStartedAt: prev?.workingStartedAt ?? null,
+      lastCompletedAt: prev?.lastCompletedAt ?? null,
+      autoSettleDisabled: false,
+    }));
+    const rpc = activeRpc;
+    if (rpc) void rpc.call("settle", { threadId }).catch(() => scheduleRealtimeRefresh("lifecycle"));
+  },
+
+  settleOnPrMerge(threadId: string) {
+    const existing = snapshot.lifecycleById.get(threadId);
+    if (existing?.autoSettleDisabled || existing?.settledAt !== null) return;
+    const at = Date.now();
+    optimisticUpdateLifecycle(threadId, (prev) => ({
+      threadId,
+      settledAt: at,
+      snoozedUntil: null,
+      snoozedAt: null,
+      wokeAcknowledgedAt: null,
+      workingStartedAt: prev?.workingStartedAt ?? null,
+      lastCompletedAt: prev?.lastCompletedAt ?? null,
+      autoSettleDisabled: false,
+    }));
+    const rpc = activeRpc;
+    if (rpc) {
+      void rpc
+        .call("settleOnPrMerge", { threadId })
+        .catch(() => scheduleRealtimeRefresh("lifecycle"));
+    }
+  },
+
+  unsettle(threadId: string) {
+    optimisticUpdateLifecycle(threadId, (prev) => ({
+      threadId,
+      settledAt: null,
+      snoozedUntil: prev?.snoozedUntil ?? null,
+      snoozedAt: prev?.snoozedAt ?? null,
+      wokeAcknowledgedAt: prev?.wokeAcknowledgedAt ?? null,
+      workingStartedAt: prev?.workingStartedAt ?? null,
+      lastCompletedAt: Date.now(),
+      autoSettleDisabled: true,
+    }));
+    const rpc = activeRpc;
+    if (rpc) void rpc.call("unsettle", { threadId }).catch(() => scheduleRealtimeRefresh("lifecycle"));
+  },
+
+  setAutoSettleDisabled(threadId: string, disabled: boolean) {
+    optimisticUpdateLifecycle(threadId, (prev) => ({
+      threadId,
+      settledAt: disabled ? null : prev?.settledAt ?? null,
+      snoozedUntil: prev?.snoozedUntil ?? null,
+      snoozedAt: prev?.snoozedAt ?? null,
+      wokeAcknowledgedAt: prev?.wokeAcknowledgedAt ?? null,
+      workingStartedAt: prev?.workingStartedAt ?? null,
+      lastCompletedAt: prev?.lastCompletedAt ?? null,
+      autoSettleDisabled: disabled,
+    }));
+    const rpc = activeRpc;
+    if (rpc) {
+      void rpc
+        .call("setAutoSettleDisabled", { threadId, disabled })
+        .catch(() => scheduleRealtimeRefresh("lifecycle"));
+    }
+  },
+
+  snooze(threadId: string, snoozedUntil: number) {
+    const at = Date.now();
+    optimisticUpdateLifecycle(threadId, (prev) => ({
+      threadId,
+      settledAt: null,
+      snoozedUntil,
+      snoozedAt: at,
+      wokeAcknowledgedAt: null,
+      workingStartedAt: prev?.workingStartedAt ?? null,
+      lastCompletedAt: prev?.lastCompletedAt ?? null,
+      autoSettleDisabled: prev?.autoSettleDisabled ?? false,
+    }));
+    const rpc = activeRpc;
+    if (rpc) {
+      void rpc
+        .call("snooze", { threadId, snoozedUntil })
+        .catch(() => scheduleRealtimeRefresh("lifecycle"));
+    }
+  },
+
+  unsnooze(threadId: string) {
+    optimisticUpdateLifecycle(threadId, (prev) => ({
+      threadId,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      wokeAcknowledgedAt: null,
+      workingStartedAt: prev?.workingStartedAt ?? null,
+      lastCompletedAt: Date.now(),
+      autoSettleDisabled: prev?.autoSettleDisabled ?? false,
+    }));
+    const rpc = activeRpc;
+    if (rpc) void rpc.call("unsnooze", { threadId }).catch(() => scheduleRealtimeRefresh("lifecycle"));
+  },
+
+  acknowledgeWoke(threadId: string, acknowledgedAt?: number) {
+    const at = acknowledgedAt ?? Date.now();
+    optimisticUpdateLifecycle(threadId, (prev) => ({
+      threadId,
+      settledAt: prev?.settledAt ?? null,
+      snoozedUntil: prev?.snoozedUntil ?? null,
+      snoozedAt: prev?.snoozedAt ?? null,
+      wokeAcknowledgedAt: at,
+      workingStartedAt: prev?.workingStartedAt ?? null,
+      lastCompletedAt: prev?.lastCompletedAt ?? null,
+      autoSettleDisabled: prev?.autoSettleDisabled ?? false,
+    }));
+    const rpc = activeRpc;
+    if (rpc) {
+      void rpc
+        .call("acknowledgeWoke", { threadId, acknowledgedAt: at })
+        .catch(() => scheduleRealtimeRefresh("lifecycle"));
+    }
+  },
+
+  async regenerateTitle(threadId: string): Promise<string | null> {
+    const rpc = activeRpc;
+    if (!rpc) return null;
+    const nextAdding = new Set(snapshot.regeneratingTitleIds);
+    nextAdding.add(threadId);
+    snapshot = { ...snapshot, regeneratingTitleIds: nextAdding };
+    emit();
+    try {
+      const res = await rpc.call("regenerateTitle", { threadId });
+      return res.title;
+    } catch {
+      return null;
+    } finally {
+      const nextRemoving = new Set(snapshot.regeneratingTitleIds);
+      nextRemoving.delete(threadId);
+      snapshot = { ...snapshot, regeneratingTitleIds: nextRemoving };
+      emit();
+    }
+  },
+
+  setProjectIcon(
+    projectId: string,
+    next: { kind: ProjectIconKind; value: string; color: ProjectIconColor | null },
+  ) {
+    const updated: ProjectIconConfig = {
+      projectId,
+      kind: next.kind,
+      value: next.value,
+      color: next.color,
+      updatedAt: Date.now(),
+    };
+    const nextIcons = new Map(snapshot.projectIconsById);
+    nextIcons.set(projectId, updated);
+    snapshot = { ...snapshot, projectIconsById: nextIcons };
+    emit();
+    const rpc = activeRpc;
+    if (rpc) {
       void rpc
         .call("setProjectIcon", {
           projectId,
@@ -343,88 +387,162 @@ export function useT3InboxStore(): T3InboxStore {
           value: next.value,
           color: next.color,
         })
-        .catch(refresh);
-    },
-    [rpc, refresh],
-  );
+        .catch(() => scheduleRealtimeRefresh("full"));
+    }
+  },
 
-  const clearProjectIcon = useCallback(
-    (projectId: string) => {
-      setProjectIcons((prev) => prev.filter((item) => item.projectId !== projectId));
-      void rpc.call("clearProjectIcon", { projectId }).catch(refresh);
-    },
-    [rpc, refresh],
-  );
+  clearProjectIcon(projectId: string) {
+    const nextIcons = new Map(snapshot.projectIconsById);
+    nextIcons.delete(projectId);
+    snapshot = { ...snapshot, projectIconsById: nextIcons };
+    emit();
+    const rpc = activeRpc;
+    if (rpc) {
+      void rpc.call("clearProjectIcon", { projectId }).catch(() => scheduleRealtimeRefresh("full"));
+    }
+  },
 
-  const attachIssue = useCallback(
-    async (input: {
-      threadId: string;
-      issueKey: string;
-      title: string;
-      url?: string | null;
-      state?: ThreadIssueState;
-      tracker?: ThreadIssueTracker;
-    }) => {
-      const created = await rpc.call("attachIssue", {
-        threadId: input.threadId,
-        issueKey: input.issueKey,
-        title: input.title,
-        url: input.url ?? null,
-        state: input.state ?? "open",
-        tracker: input.tracker ?? "github",
+  async attachIssue(input: {
+    threadId: string;
+    issueKey: string;
+    title: string;
+    url?: string | null;
+    state?: ThreadIssueState;
+    tracker?: ThreadIssueTracker;
+  }) {
+    const rpc = activeRpc;
+    if (!rpc) return;
+    const created = await rpc.call("attachIssue", {
+      threadId: input.threadId,
+      issueKey: input.issueKey,
+      title: input.title,
+      url: input.url ?? null,
+      state: input.state ?? "open",
+      tracker: input.tracker ?? "github",
+    });
+    const nextMap = new Map(snapshot.issuesByThreadId);
+    const prev = nextMap.get(created.threadId) ?? [];
+    nextMap.set(created.threadId, [...prev, created]);
+    snapshot = { ...snapshot, issuesByThreadId: nextMap };
+    emit();
+  },
+
+  updateIssueState(id: string, state: ThreadIssueState) {
+    const nextMap = new Map<string, readonly ThreadIssueRecord[]>();
+    for (const [tid, list] of snapshot.issuesByThreadId.entries()) {
+      let changed = false;
+      const mapped = list.map((issue) => {
+        if (issue.id === id) {
+          changed = true;
+          return { ...issue, state };
+        }
+        return issue;
       });
-      setThreadIssues((prev) => [...prev, created]);
-    },
-    [rpc],
-  );
+      nextMap.set(tid, changed ? mapped : list);
+    }
+    snapshot = { ...snapshot, issuesByThreadId: nextMap };
+    emit();
+    const rpc = activeRpc;
+    if (rpc) void rpc.call("updateIssueState", { id, state }).catch(() => scheduleRealtimeRefresh("full"));
+  },
 
-  const updateIssueState = useCallback(
-    (id: string, state: ThreadIssueState) => {
-      setThreadIssues((prev) =>
-        prev.map((issue) => (issue.id === id ? { ...issue, state } : issue)),
-      );
-      void rpc.call("updateIssueState", { id, state }).catch(refresh);
-    },
-    [rpc, refresh],
-  );
+  removeIssue(id: string) {
+    const nextMap = new Map<string, readonly ThreadIssueRecord[]>();
+    for (const [tid, list] of snapshot.issuesByThreadId.entries()) {
+      const filtered = list.filter((issue) => issue.id !== id);
+      if (filtered.length > 0) nextMap.set(tid, filtered);
+    }
+    snapshot = { ...snapshot, issuesByThreadId: nextMap };
+    emit();
+    const rpc = activeRpc;
+    if (rpc) void rpc.call("removeIssue", { id }).catch(() => scheduleRealtimeRefresh("full"));
+  },
 
-  const removeIssue = useCallback(
-    (id: string) => {
-      setThreadIssues((prev) => prev.filter((issue) => issue.id !== id));
-      void rpc.call("removeIssue", { id }).catch(refresh);
-    },
-    [rpc, refresh],
-  );
-
-  const refreshFavicons = useCallback(async () => {
+  async refreshFavicons() {
+    const rpc = activeRpc;
+    if (!rpc) return;
     const res = await rpc.call("refreshFavicons", null);
-    setFavicons(res.projectFavicons);
+    snapshot = {
+      ...snapshot,
+      faviconsByProjectId: new Map(res.projectFavicons.map((f) => [f.projectId, f.dataUrl])),
+    };
+    emit();
+  },
+};
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+function getSnapshot(): StoreSnapshot {
+  return snapshot;
+}
+
+// Shared 60-second minute clock for relative-time leaf labels only.
+let minuteNow = Date.now();
+const minuteListeners = new Set<() => void>();
+let minuteInterval: ReturnType<typeof setInterval> | null = null;
+
+function subscribeMinuteClock(listener: () => void) {
+  minuteListeners.add(listener);
+  if (minuteInterval === null && typeof window !== "undefined") {
+    minuteInterval = setInterval(() => {
+      minuteNow = Date.now();
+      for (const l of minuteListeners) l();
+    }, 60_000);
+  }
+  return () => {
+    minuteListeners.delete(listener);
+    if (minuteListeners.size === 0 && minuteInterval !== null) {
+      clearInterval(minuteInterval);
+      minuteInterval = null;
+    }
+  };
+}
+
+function getMinuteNow(): number {
+  return minuteNow;
+}
+
+export function useMinuteNow(): number {
+  return useSyncExternalStore(subscribeMinuteClock, getMinuteNow, getMinuteNow);
+}
+
+export function useT3InboxStore(): T3InboxStore {
+  const rpc = useRpc<typeof t3InboxRpcContract>();
+  const connectionState = useRealtimeConnectionState();
+  const state = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+
+  activeRpc = rpc;
+
+  useEffect(() => {
+    activeRpc = rpc;
+    if (!bootstrapRequested) {
+      bootstrapRequested = true;
+      runFullRefresh(rpc);
+    }
   }, [rpc]);
 
-  return {
-    loaded,
-    lifecycleById,
-    projectIconsById,
-    faviconsByProjectId,
-    issuesByThreadId,
-    hosts,
-    hostsById,
-    defaultProjectsRoot,
-    regeneratingTitleIds: regeneratingIds,
-    nowMs,
-    settle,
-    settleOnPrMerge,
-    unsettle,
-    setAutoSettleDisabled,
-    snooze,
-    unsnooze,
-    acknowledgeWoke,
-    regenerateTitle,
-    setProjectIcon,
-    clearProjectIcon,
-    attachIssue,
-    updateIssueState,
-    removeIssue,
-    refreshFavicons,
-  };
+  useEffect(() => {
+    if (connectionState === "connected" && state.loaded) {
+      scheduleRealtimeRefresh("full");
+    }
+  }, [connectionState, state.loaded]);
+
+  useRealtime(T3_INBOX_CHANNEL, (payload) => {
+    const reason =
+      payload && typeof payload === "object" && "reason" in payload
+        ? String((payload as { reason?: unknown }).reason ?? "")
+        : "";
+    if (LIFECYCLE_ONLY_REASONS.has(reason)) {
+      scheduleRealtimeRefresh("lifecycle");
+    } else {
+      scheduleRealtimeRefresh("full");
+    }
+  });
+
+  return useMemo(() => ({ ...state, ...stableActions }), [state]);
 }

@@ -1,5 +1,6 @@
 // room-plugin-t3-inbox frontend entry — 1-to-1 T3 Code Inbox Sidebar & Compose Page for Cloudroom.
 import { definePluginApp } from "@cloudroom-dev/plugin-sdk/app";
+import { DollarSkillPopup } from "./src/DollarSkillPopup";
 import { DraftObserverBanner } from "./src/DraftObserver";
 import { ChildThreadsChip, ParentThreadChip } from "./src/HeaderChips";
 import { ProjectIconsSettingsSection } from "./src/SettingsSection";
@@ -29,8 +30,7 @@ export default definePluginApp((app) => {
     component: T3ComposePage,
   });
 
-  // Invisible composer observer syncing T3 Compose drafts, native `/` compose drafts,
-  // and existing-thread unsent draft indicators & off-screen discard handles.
+  // Invisible composer observer + T3 `$` skills-only autocomplete popup on ["new-thread", "thread"].
   app.composer.customize({
     id: "t3-draft-tracker",
     scopes: ["new-thread", "thread"],
@@ -39,6 +39,11 @@ export default definePluginApp((app) => {
         id: "draft-observer",
         chrome: "bare",
         component: DraftObserverBanner,
+      },
+      {
+        id: "dollar-skills",
+        chrome: "bare",
+        component: DollarSkillPopup,
       },
     ],
   });

@@ -103,12 +103,14 @@ export function T3ComposePage({ subPath }: PluginNavPanelProps) {
     }
   }, [draftId, navigate]);
 
+  const selectedProjectIdRef = useRef<string | null>(null);
+
   // Register active compose draft & park on leave.
   useEffect(() => {
     if (!draftId) return;
     setActiveComposeDraftId(draftId);
     return () => {
-      parkComposeDraft(draftId);
+      parkComposeDraft(draftId, selectedProjectIdRef.current);
       setActiveComposeDraftId(null);
     };
   }, [draftId]);
@@ -136,6 +138,7 @@ export function T3ComposePage({ subPath }: PluginNavPanelProps) {
   });
   const [focusSeq, setFocusSeq] = useState(1);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
+  selectedProjectIdRef.current = selectedProjectId;
 
   // Re-sync selectedProjectId when switching between drafts or once projects finish loading.
   const prevDraftIdRef = useRef<string | null>(draftId);
@@ -201,7 +204,7 @@ export function T3ComposePage({ subPath }: PluginNavPanelProps) {
 
   const handleStartBlankDraft = () => {
     if (draftId) {
-      parkComposeDraft(draftId);
+      parkComposeDraft(draftId, selectedProjectIdRef.current);
     }
     const freshId = generateDraftId();
     navigate.toPluginPanel("compose", { subPath: freshId });
@@ -301,7 +304,6 @@ export function T3ComposePage({ subPath }: PluginNavPanelProps) {
             key={draftId}
             draftKey={draftStorageKeyFor(draftId)}
             defaultProjectId={selectedProjectId ?? undefined}
-            initialPrompt={initialDraft?.needsInitialPromptSeed ? initialDraft.text : undefined}
             focusRequest={focusSeq}
             layout="document"
             placeholder={

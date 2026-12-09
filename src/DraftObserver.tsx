@@ -1,9 +1,8 @@
 import { useEffect, useRef } from "react";
 import { useComposer } from "@cloudroom-dev/plugin-sdk/app";
 import {
-  clearNativeRootMirrorOnSubmit,
   flushDraftStorageNow,
-  mirrorNativeRootCompose,
+  registerNativeRootComposerHandle,
   registerThreadComposerHandle,
   syncComposeDraft,
   upsertThreadDraftPreview,
@@ -31,10 +30,10 @@ function extractDraftIdFromComposerKey(key: string | null | undefined): string |
  * Invisible composer observer mounted on ["new-thread", "thread"].
  *
  * - Inside our T3 New Thread compose page (`draftKey = "t3-inbox:<draftId>"`):
- *   mirrors text, attachments, and selected project into that exact draft card.
- * - Inside Cloudroom's built-in root `/` compose screen:
- *   mirrors snapshot so navigating away parks it into a yellow draft card and clears `/`
- *   (using dual-compat `clearComposerSafely` — never throws on v195).
+ *   tracks text, attachments, and selected project into that exact draft card without
+ *   ever deleting an existing draft on transient empty mount/project-switch frames.
+ * - Inside Cloudroom's native `/` compose screen:
+ *   captures the root handle so migrating `/` into a T3 yellow draft card clears `/` cleanly.
  * - Inside any existing thread:
  *   retains the off-screen-writable composer handle and tracks unsent draft presence so
  *   both the T3 yellow Notepad indicator and hover `×` discard work on v195 and 0.6.58+.
@@ -51,20 +50,18 @@ export function DraftObserverBanner() {
   const isSubmitting = composer.isSubmitting === true;
   const composerKey = composer.key ?? "";
 
-  // Determine whether this banner is mounted inside our T3 Compose panel or native `/`.
   const keyDraftId = extractDraftIdFromComposerKey(composerKey);
   const composeDraftId =
     scopeKind === "new-thread" ? keyDraftId ?? activeDraftId : null;
 
-  const wasSubmittingRef = useRef(false);
+  // Track whether we've observed non-empty content for the current composeDraftId in this mount.
+  // Only then can transitioning to empty delete the draft card (guards against frame-0 empty wipes!).
+  const sawNonEmptyForDraftRef = useRef<string | null>(null);
 
-  // Subscribe to `onSubmitted` when available on newer Cloudroom hosts.
   useEffect(() => {
     if (typeof composer.onSubmitted !== "function") return undefined;
     return composer.onSubmitted(() => {
-      if (scopeKind === "new-thread" && !composeDraftId) {
-        clearNativeRootMirrorOnSubmit();
-      } else if (scopeKind === "thread" && threadId) {
+      if (scopeKind === "thread" && threadId) {
         upsertThreadDraftPreview({
           threadId,
           text: "",
@@ -73,39 +70,32 @@ export function DraftObserverBanner() {
         });
       }
     });
-  }, [composer, scopeKind, composeDraftId, threadId]);
+  }, [composer, scopeKind, threadId]);
 
-  // Flush debounced storage on unmount.
   useEffect(() => {
     return () => {
       flushDraftStorageNow();
     };
   }, []);
 
-  // Mirror state for T3 Compose drafts, native `/` compose, and existing threads.
   useEffect(() => {
     if (scopeKind === "new-thread") {
       if (composeDraftId) {
+        const hasContent = text.trim().length > 0 || attachmentCount > 0;
+        if (hasContent) {
+          sawNonEmptyForDraftRef.current = composeDraftId;
+        }
         syncComposeDraft({
           draftId: composeDraftId,
           projectId,
           text,
           attachmentCount,
+          allowEmptyDelete: sawNonEmptyForDraftRef.current === composeDraftId,
           handle: composer,
         });
       } else {
-        mirrorNativeRootCompose({
-          handle: composer,
-          projectId,
-          text,
-          attachmentCount,
-          isSubmitting,
-        });
-        if (wasSubmittingRef.current && !isSubmitting && text.trim().length === 0 && attachmentCount === 0) {
-          clearNativeRootMirrorOnSubmit();
-        }
+        registerNativeRootComposerHandle(composer);
       }
-      wasSubmittingRef.current = isSubmitting;
       return;
     }
 
@@ -113,10 +103,8 @@ export function DraftObserverBanner() {
       registerThreadComposerHandle(threadId, composer);
       if (isSubmitting) {
         // Don't delete on failed submit; wait for empty text or onSubmitted.
-        wasSubmittingRef.current = true;
         return;
       }
-      wasSubmittingRef.current = false;
       upsertThreadDraftPreview({
         threadId,
         text,

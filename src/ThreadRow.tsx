@@ -84,9 +84,10 @@ import {
   formatDraftPreview,
   generateDraftId,
   parkComposeDraft,
-  useDraftStore,
+  useHasThreadDraft,
   type SavedNewThreadDraft,
 } from "./draft-store";
+import { useMinuteNow } from "./use-t3-inbox-store";
 import {
   classifyHostMachine,
   detectIssueKeysFromText,
@@ -190,6 +191,16 @@ function resolveEnvironmentBadge(
 function WorkingTimer({ startedAt }: { startedAt: number }) {
   const now = useSyncExternalStore(subscribeSecondTick, getSecondSnapshot, getSecondSnapshot);
   return <span className="tabular-nums">{formatWorkingDuration(now - startedAt)}</span>;
+}
+
+function CompactRelativeTime({ timestamp }: { timestamp: number }) {
+  const now = useMinuteNow();
+  return <>{formatCompactRelativeTime(timestamp, now)}</>;
+}
+
+function SnoozeWakeTime({ wakeUntil }: { wakeUntil: number }) {
+  const now = useMinuteNow();
+  return <>{snoozeWakeLabel(wakeUntil, now)}</>;
 }
 
 function StatusGlyph({ kind, className }: { kind: T3RowStatusKind; className?: string }) {
@@ -474,20 +485,19 @@ export interface ThreadCardProps {
   showHostName: boolean;
   showBranchInSubtitle: boolean;
   autoSettleOnPrMerge: boolean;
-  nowMs: number;
   onNavigate: () => void;
-  onSettle: () => void;
-  onAutoSettleOnPrMerge: () => void;
-  onUnsettle: () => void;
-  onSetAutoSettleDisabled: (disabled: boolean) => void;
-  onSnooze: (snoozedUntil: number) => void;
-  onUnsnooze: () => void;
-  onAcknowledgeWoke: (wokeAt: number) => void;
-  onRegenerateTitle: () => Promise<string | null>;
-  onRequestCustomSnooze: () => void;
-  onRequestEditIssues: () => void;
-  onRequestEditProjectIcon: () => void;
-  onToggleProjectScope: () => void;
+  onSettle: (threadId: string) => void;
+  onAutoSettleOnPrMerge: (threadId: string) => void;
+  onUnsettle: (threadId: string) => void;
+  onSetAutoSettleDisabled: (threadId: string, disabled: boolean) => void;
+  onSnooze: (threadId: string, snoozedUntil: number) => void;
+  onUnsnooze: (threadId: string) => void;
+  onAcknowledgeWoke: (threadId: string, wokeAt: number) => void;
+  onRegenerateTitle: (threadId: string) => Promise<string | null>;
+  onRequestCustomSnooze: (threadId: string) => void;
+  onRequestEditIssues: (threadId: string) => void;
+  onRequestEditProjectIcon: (projectId: string) => void;
+  onToggleProjectScope: (projectId: string) => void;
 }
 
 /**
@@ -510,7 +520,6 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
     showHostName,
     showBranchInSubtitle,
     autoSettleOnPrMerge,
-    nowMs,
     onNavigate,
     onSettle,
     onAutoSettleOnPrMerge,
@@ -532,7 +541,7 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
   const { splitProps, layout } = useSidebarThreadSplit(thread.id);
   const { pullRequest } = useSidebarThreadPullRequest(thread.id);
   const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
-  const draftState = useDraftStore();
+  const hasPluginThreadDraft = useHasThreadDraft(thread.id);
   const pluginRowStatus = useSidebarThreadRowStatus(thread.id);
   const jumpShortcut = useSidebarThreadShortcut(thread.id);
 
@@ -541,10 +550,10 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
   const [subagentsOpen, setSubagentsOpen] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
 
-  const hasPluginThreadDraft = Boolean(draftState.threadDrafts[thread.id]);
   const hasDraft = !isActive && layout === null && (hasUnsubmittedDraft || hasPluginThreadDraft);
-  const rowStatus = resolveRowStatus(thread, record, nowMs);
-  const wokeAt = resolveUnseenWokeAt(thread, record, nowMs);
+  const statusNowMs = Date.now();
+  const rowStatus = resolveRowStatus(thread, record, statusNowMs);
+  const wokeAt = resolveUnseenWokeAt(thread, record, statusNowMs);
   const parkable = canParkThread(thread);
   const recede = shouldRecedeRow({ status: rowStatus.kind, isActive, hasDraft });
   const working = isThreadWorking(thread);
@@ -559,12 +568,13 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
     if (record?.autoSettleDisabled || record?.settledAt !== null) return;
     if (thread.isPinned || working || !parkable) return;
     prMergedTriggeredRef.current = pullRequest.number;
-    onAutoSettleOnPrMerge();
+    onAutoSettleOnPrMerge(thread.id);
   }, [
     autoSettleOnPrMerge,
     pullRequest,
     record?.autoSettleDisabled,
     record?.settledAt,
+    thread.id,
     thread.isPinned,
     working,
     parkable,
@@ -606,7 +616,7 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
   const handleOpen = (event: MouseEvent) => {
     event.preventDefault();
     if (wokeAt !== null) {
-      onAcknowledgeWoke(wokeAt);
+      onAcknowledgeWoke(thread.id, wokeAt);
     }
     navigate.toThread(thread.id, { split: event.metaKey || event.ctrlKey });
     onNavigate();
@@ -619,7 +629,7 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
   };
 
   const handleRegenerateTitle = () => {
-    void onRegenerateTitle().then((next) => {
+    void onRegenerateTitle(thread.id).then((next) => {
       if (next) toast.success(`Renamed to “${next}”`);
       else toast.error("Could not regenerate title");
     });
@@ -635,24 +645,24 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
       thread={thread}
       projectName={project?.name ?? null}
       record={record}
-      nowMs={nowMs}
+      nowMs={statusNowMs}
       disabled={isRenaming}
       isScopedToProject={isScopedToProject}
       isRegeneratingTitle={isRegeneratingTitle}
       onOpenChange={setContextMenuOpen}
       onStartRename={() => setIsRenaming(true)}
       onRegenerateTitle={handleRegenerateTitle}
-      onSettle={onSettle}
-      onUnsettle={onUnsettle}
-      onSetAutoSettleDisabled={onSetAutoSettleDisabled}
-      onSnooze={onSnooze}
-      onUnsnooze={onUnsnooze}
-      onRequestCustomSnooze={onRequestCustomSnooze}
-      onRequestEditIssues={onRequestEditIssues}
-      onRequestEditProjectIcon={onRequestEditProjectIcon}
-      onToggleProjectScope={onToggleProjectScope}
+      onSettle={() => onSettle(thread.id)}
+      onUnsettle={() => onUnsettle(thread.id)}
+      onSetAutoSettleDisabled={(disabled) => onSetAutoSettleDisabled(thread.id, disabled)}
+      onSnooze={(until) => onSnooze(thread.id, until)}
+      onUnsnooze={() => onUnsnooze(thread.id)}
+      onRequestCustomSnooze={() => onRequestCustomSnooze(thread.id)}
+      onRequestEditIssues={() => onRequestEditIssues(thread.id)}
+      onRequestEditProjectIcon={() => onRequestEditProjectIcon(thread.projectId)}
+      onToggleProjectScope={() => onToggleProjectScope(thread.projectId)}
     >
-      <li className="list-none py-0.5">
+      <li className="list-none py-0.5 [content-visibility:auto] [contain-intrinsic-size:auto_76px]">
         <HoverCardPrimitive.Root openDelay={550} closeDelay={100}>
           <HoverCardPrimitive.Trigger asChild>
             <div
@@ -749,7 +759,7 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                             onClick={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              onAcknowledgeWoke(wokeAt);
+                              onAcknowledgeWoke(thread.id, wokeAt);
                             }}
                             onPointerDown={(e) => e.stopPropagation()}
                             className="pointer-events-auto inline-flex cursor-pointer items-center gap-1 font-medium text-amber-600 hover:underline dark:text-amber-400"
@@ -772,10 +782,12 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                           </span>
                         ) : (
                           <span className="text-muted-foreground">
-                            {formatCompactRelativeTime(
-                              record?.lastCompletedAt ?? Math.max(thread.createdAt, thread.latestAttentionAt),
-                              nowMs,
-                            )}
+                            <CompactRelativeTime
+                              timestamp={
+                                record?.lastCompletedAt ??
+                                Math.max(thread.createdAt, thread.latestAttentionAt)
+                              }
+                            />
                           </span>
                         )}
                       </span>
@@ -808,8 +820,8 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                               <SnoozePopoverButton
                                 open={snoozeOpen}
                                 onOpenChange={setSnoozeOpen}
-                                onSnooze={onSnooze}
-                                onRequestCustom={onRequestCustomSnooze}
+                                onSnooze={(until) => onSnooze(thread.id, until)}
+                                onRequestCustom={() => onRequestCustomSnooze(thread.id)}
                               />
                               <button
                                 type="button"
@@ -818,7 +830,7 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                                 onClick={(e) => {
                                   e.preventDefault();
                                   e.stopPropagation();
-                                  onSettle();
+                                  onSettle(thread.id);
                                 }}
                                 onPointerDown={(e) => e.stopPropagation()}
                                 className="inline-flex h-5 cursor-pointer items-center gap-0.5 rounded-md px-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground"
@@ -1003,7 +1015,7 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                       if (allIssues.length === 1 && firstIssue.url) {
                         navigate.openUrl(firstIssue.url);
                       } else {
-                        onRequestEditIssues();
+                        onRequestEditIssues(thread.id);
                       }
                     }}
                     onPointerDown={(e) => e.stopPropagation()}
@@ -1134,7 +1146,6 @@ export const SlimRow = memo(function SlimRow({
   isActive,
   isScopedToProject,
   isRegeneratingTitle,
-  nowMs,
   onNavigate,
   onRestore,
   onSettle,
@@ -1155,33 +1166,32 @@ export const SlimRow = memo(function SlimRow({
   isActive: boolean;
   isScopedToProject: boolean;
   isRegeneratingTitle: boolean;
-  nowMs: number;
   onNavigate: () => void;
-  onRestore: () => void;
-  onSettle: () => void;
-  onSetAutoSettleDisabled: (disabled: boolean) => void;
-  onSnooze: (snoozedUntil: number) => void;
-  onRegenerateTitle: () => Promise<string | null>;
-  onRequestCustomSnooze: () => void;
-  onRequestEditIssues: () => void;
-  onRequestEditProjectIcon: () => void;
-  onToggleProjectScope: () => void;
+  onRestore: (threadId: string) => void;
+  onSettle: (threadId: string) => void;
+  onSetAutoSettleDisabled: (threadId: string, disabled: boolean) => void;
+  onSnooze: (threadId: string, snoozedUntil: number) => void;
+  onRegenerateTitle: (threadId: string) => Promise<string | null>;
+  onRequestCustomSnooze: (threadId: string) => void;
+  onRequestEditIssues: (threadId: string) => void;
+  onRequestEditProjectIcon: (projectId: string) => void;
+  onToggleProjectScope: (projectId: string) => void;
 }) {
   const navigate = useRoomNavigate();
   const sdk = useSdk();
   const { splitProps } = useSidebarThreadSplit(thread.id);
   const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
+  const hasPluginThreadDraft = useHasThreadDraft(thread.id);
   const jumpShortcut = useSidebarThreadShortcut(thread.id);
-  const draftState = useDraftStore();
   const [isRenaming, setIsRenaming] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
 
-  const hasDraft = !isActive && (hasUnsubmittedDraft || Boolean(draftState.threadDrafts[thread.id]));
+  const hasDraft = !isActive && (hasUnsubmittedDraft || hasPluginThreadDraft);
   const wakeUntil = record?.snoozedUntil ?? null;
   const settledAt = record?.settledAt ?? Math.max(thread.createdAt, thread.latestAttentionAt);
 
   const handleRegenerateTitle = () => {
-    void onRegenerateTitle().then((next) => {
+    void onRegenerateTitle(thread.id).then((next) => {
       if (next) toast.success(`Renamed to “${next}”`);
       else toast.error("Could not regenerate title");
     });
@@ -1192,24 +1202,24 @@ export const SlimRow = memo(function SlimRow({
       thread={thread}
       projectName={project?.name ?? null}
       record={record}
-      nowMs={nowMs}
+      nowMs={Date.now()}
       disabled={isRenaming}
       isScopedToProject={isScopedToProject}
       isRegeneratingTitle={isRegeneratingTitle}
       onOpenChange={setContextMenuOpen}
       onStartRename={() => setIsRenaming(true)}
       onRegenerateTitle={handleRegenerateTitle}
-      onSettle={onSettle}
-      onUnsettle={onRestore}
-      onSetAutoSettleDisabled={onSetAutoSettleDisabled}
-      onSnooze={onSnooze}
-      onUnsnooze={onRestore}
-      onRequestCustomSnooze={onRequestCustomSnooze}
-      onRequestEditIssues={onRequestEditIssues}
-      onRequestEditProjectIcon={onRequestEditProjectIcon}
-      onToggleProjectScope={onToggleProjectScope}
+      onSettle={() => onSettle(thread.id)}
+      onUnsettle={() => onRestore(thread.id)}
+      onSetAutoSettleDisabled={(disabled) => onSetAutoSettleDisabled(thread.id, disabled)}
+      onSnooze={(until) => onSnooze(thread.id, until)}
+      onUnsnooze={() => onRestore(thread.id)}
+      onRequestCustomSnooze={() => onRequestCustomSnooze(thread.id)}
+      onRequestEditIssues={() => onRequestEditIssues(thread.id)}
+      onRequestEditProjectIcon={() => onRequestEditProjectIcon(thread.projectId)}
+      onToggleProjectScope={() => onToggleProjectScope(thread.projectId)}
     >
-      <li className="list-none">
+      <li className="list-none [content-visibility:auto] [contain-intrinsic-size:auto_36px]">
         <div
           className={cn(
             "group/slim relative flex h-9 items-center gap-2 rounded-md px-2.5 transition-colors select-none",
@@ -1298,11 +1308,13 @@ export const SlimRow = memo(function SlimRow({
                   {shelf === "snoozed" && wakeUntil !== null ? (
                     <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
                       <AlarmClockIcon className="size-3" />
-                      <span>{snoozeWakeLabel(wakeUntil, nowMs)}</span>
+                      <span>
+                        <SnoozeWakeTime wakeUntil={wakeUntil} />
+                      </span>
                     </span>
                   ) : (
                     <span className="text-muted-foreground/80">
-                      {formatCompactRelativeTime(settledAt, nowMs)}
+                      <CompactRelativeTime timestamp={settledAt} />
                     </span>
                   )}
                 </span>
@@ -1331,7 +1343,7 @@ export const SlimRow = memo(function SlimRow({
                     onClick={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      onRestore();
+                      onRestore(thread.id);
                     }}
                     onPointerDown={(e) => e.stopPropagation()}
                     className="inline-flex cursor-pointer items-center rounded-md p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"

@@ -28,3 +28,4 @@ Configure in Settings → Plugins → T3 Inbox or via `room-cli plugin config t3
 - `autoSettleHours` (default `72`): automatically settle inactive read threads after N hours (`0` to disable).
 - `autoSettleOnPrMerge` (default `true`): automatically settle a thread when its linked PR merges.
 - `defaultProjectsRoot` (default `""`): default parent directory for T3 Add Project (`New project` and `Git / GitHub` clone).
+- `replaceDefaultNewThread` (default `true`): intercept `Cmd+N`, Cloudroom's sidebar New thread button, and `/` to open the T3 New Thread page with isolated multi-drafts.

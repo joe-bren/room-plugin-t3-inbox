@@ -15,12 +15,11 @@ import { CheckIcon, ChevronDownIcon, FolderPlusIcon, PlusIcon, SquarePenIcon } f
 import { AddProjectDialog } from "./AddProjectDialog";
 import {
   generateDraftId,
+  migrateNativeRootDraftIfAny,
   parkComposeDraft,
-  parkNativeRootDraftOnLeave,
   useDraftStore,
 } from "./draft-store";
 import {
-  childrenOf,
   partitionT3Inbox,
   SETTLED_INITIAL_COUNT,
   SETTLED_PAGE_COUNT,
@@ -70,6 +69,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const autoSettleHours =
     typeof settingsValues?.autoSettleHours === "number" ? settingsValues.autoSettleHours : 72;
   const autoSettleOnPrMerge = settingsValues?.autoSettleOnPrMerge !== false;
+  const replaceDefaultNewThread = settingsValues?.replaceDefaultNewThread !== false;
 
   const [scope, setScope] = useState<string>(ALL_PROJECTS);
   const [workingExpanded, setWorkingExpanded] = useState(true);
@@ -85,11 +85,16 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const openFreshBlankDraft = useCallback(() => {
     if (draftState.activeDraftId) {
       parkComposeDraft(draftState.activeDraftId);
+    } else {
+      migrateNativeRootDraftIfAny();
     }
     const freshId = generateDraftId();
     navigate.toPluginPanel("compose", { subPath: freshId });
     onNavigate();
   }, [draftState.activeDraftId, navigate, onNavigate]);
+
+  const openFreshBlankDraftRef = useRef(openFreshBlankDraft);
+  openFreshBlankDraftRef.current = openFreshBlankDraft;
 
   useEffect(() => {
     const open = () => setAddProjectOpen(true);
@@ -100,20 +105,75 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   }, []);
 
   useEffect(() => {
-    newBlankDraftListeners.add(openFreshBlankDraft);
+    const run = () => openFreshBlankDraftRef.current();
+    newBlankDraftListeners.add(run);
     return () => {
-      newBlankDraftListeners.delete(openFreshBlankDraft);
+      newBlankDraftListeners.delete(run);
     };
-  }, [openFreshBlankDraft]);
+  }, []);
 
-  // Park any draft typed on Cloudroom's native `/` compose screen when navigating to a thread.
-  const prevActiveThreadIdRef = useRef<string | null>(activeThreadId);
+  // Replace Cloudroom's Cmd+N shortcut and built-in sidebar "New thread" button
+  // so every New Thread action opens our T3 New Thread page with a fresh blank draft!
   useEffect(() => {
-    if (prevActiveThreadIdRef.current === null && activeThreadId !== null) {
-      parkNativeRootDraftOnLeave();
+    if (!replaceDefaultNewThread || typeof window === "undefined") return undefined;
+
+    const isMac =
+      typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!mod || event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== "n") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openFreshBlankDraftRef.current();
+    };
+
+    const handleClick = (event: MouseEvent) => {
+      if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) {
+        return;
+      }
+      const target = event.target as HTMLElement | null;
+      if (!target) return;
+      const control = target.closest<HTMLElement>("button, a");
+      if (!control || control.hasAttribute("data-t3-inbox-control")) return;
+      if (!control.closest("aside, nav, [data-sidebar]")) return;
+
+      const aria = (control.getAttribute("aria-label") ?? "").trim();
+      const title = (control.getAttribute("title") ?? "").trim();
+      const text = (control.textContent ?? "").trim();
+      const isNativeNewThread =
+        /^new thread(?:\s*\(|$)/i.test(aria) ||
+        /^new thread(?:\s*\(|$)/i.test(title) ||
+        /^new thread(?:\s*⌘|\s*ctrl|$)/i.test(text);
+      if (!isNativeNewThread) return;
+
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      openFreshBlankDraftRef.current();
+    };
+
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
+    document.addEventListener("click", handleClick, { capture: true });
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown, { capture: true });
+      document.removeEventListener("click", handleClick, { capture: true });
+    };
+  }, [replaceDefaultNewThread]);
+
+  // If the user lands on Cloudroom's native `/` route (cold launch, back button, etc.),
+  // migrate any unsent native root draft into a yellow card and redirect to T3 New Thread.
+  useEffect(() => {
+    if (!replaceDefaultNewThread || typeof window === "undefined") return;
+    if (activeThreadId !== null) {
+      migrateNativeRootDraftIfAny();
+      return;
     }
-    prevActiveThreadIdRef.current = activeThreadId;
-  }, [activeThreadId]);
+    if (window.location.pathname === "/") {
+      migrateNativeRootDraftIfAny();
+      navigate.toPluginPanel("compose", { subPath: generateDraftId(), replace: true });
+    }
+  }, [replaceDefaultNewThread, activeThreadId, navigate]);
 
   const projectsById = useMemo(
     () => new Map(projects.map((project) => [project.id, project])),
@@ -242,6 +302,10 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const issueThread = issueThreadId ? threads.find((t) => t.id === issueThreadId) ?? null : null;
   const iconProject = iconProjectId ? projectsById.get(iconProjectId) ?? null : null;
 
+  const handleToggleProjectScope = useCallback((projectId: string) => {
+    setScope((prev) => (prev === projectId ? ALL_PROJECTS : projectId));
+  }, []);
+
   const renderCard = (thread: PluginSidebarThread) => {
     const project = projectsById.get(thread.projectId) ?? null;
     return (
@@ -254,7 +318,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
         hostsById={store.hostsById}
         record={store.lifecycleById.get(thread.id)}
         manualIssues={store.issuesByThreadId.get(thread.id) ?? EMPTY_ISSUES}
-        childThreads={childrenByParentId.get(thread.id) ?? childrenOf(EMPTY_THREADS, thread.id)}
+        childThreads={childrenByParentId.get(thread.id) ?? EMPTY_THREADS}
         provider={providerById.get(thread.providerId) ?? null}
         isActive={thread.id === activeThreadId}
         isScopedToProject={scopedProjectId === thread.projectId}
@@ -262,22 +326,19 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
         showHostName={showHostName}
         showBranchInSubtitle={showBranchInSubtitle}
         autoSettleOnPrMerge={autoSettleOnPrMerge}
-        nowMs={store.nowMs}
         onNavigate={onNavigate}
-        onSettle={() => handleSettle(thread.id)}
-        onAutoSettleOnPrMerge={() => store.settleOnPrMerge(thread.id)}
-        onUnsettle={() => store.unsettle(thread.id)}
-        onSetAutoSettleDisabled={(disabled) => store.setAutoSettleDisabled(thread.id, disabled)}
-        onSnooze={(until) => handleSnooze(thread.id, until)}
-        onUnsnooze={() => store.unsnooze(thread.id)}
-        onAcknowledgeWoke={(wokeAt) => store.acknowledgeWoke(thread.id, wokeAt)}
-        onRegenerateTitle={() => store.regenerateTitle(thread.id)}
-        onRequestCustomSnooze={() => setCustomSnoozeThreadId(thread.id)}
-        onRequestEditIssues={() => setIssueThreadId(thread.id)}
-        onRequestEditProjectIcon={() => setIconProjectId(thread.projectId)}
-        onToggleProjectScope={() =>
-          setScope((prev) => (prev === thread.projectId ? ALL_PROJECTS : thread.projectId))
-        }
+        onSettle={handleSettle}
+        onAutoSettleOnPrMerge={store.settleOnPrMerge}
+        onUnsettle={store.unsettle}
+        onSetAutoSettleDisabled={store.setAutoSettleDisabled}
+        onSnooze={handleSnooze}
+        onUnsnooze={store.unsnooze}
+        onAcknowledgeWoke={store.acknowledgeWoke}
+        onRegenerateTitle={store.regenerateTitle}
+        onRequestCustomSnooze={setCustomSnoozeThreadId}
+        onRequestEditIssues={setIssueThreadId}
+        onRequestEditProjectIcon={setIconProjectId}
+        onToggleProjectScope={handleToggleProjectScope}
       />
     );
   };
@@ -309,8 +370,9 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
         ) : null}
         <button
           type="button"
+          data-t3-inbox-control=""
           aria-label="New thread (T3 blank draft)"
-          title="New thread (T3)"
+          title="New thread (⌘N)"
           onClick={openFreshBlankDraft}
           className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
         >
@@ -318,6 +380,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
         </button>
         <button
           type="button"
+          data-t3-inbox-control=""
           aria-label="Add project"
           title="Add project (T3)"
           onClick={() => setAddProjectOpen(true)}
@@ -411,23 +474,16 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
                       isActive={thread.id === activeThreadId}
                       isScopedToProject={scopedProjectId === thread.projectId}
                       isRegeneratingTitle={store.regeneratingTitleIds.has(thread.id)}
-                      nowMs={store.nowMs}
                       onNavigate={onNavigate}
-                      onRestore={() => store.unsnooze(thread.id)}
-                      onSettle={() => handleSettle(thread.id)}
-                      onSetAutoSettleDisabled={(disabled) =>
-                        store.setAutoSettleDisabled(thread.id, disabled)
-                      }
-                      onSnooze={(until) => handleSnooze(thread.id, until)}
-                      onRegenerateTitle={() => store.regenerateTitle(thread.id)}
-                      onRequestCustomSnooze={() => setCustomSnoozeThreadId(thread.id)}
-                      onRequestEditIssues={() => setIssueThreadId(thread.id)}
-                      onRequestEditProjectIcon={() => setIconProjectId(thread.projectId)}
-                      onToggleProjectScope={() =>
-                        setScope((prev) =>
-                          prev === thread.projectId ? ALL_PROJECTS : thread.projectId,
-                        )
-                      }
+                      onRestore={store.unsnooze}
+                      onSettle={handleSettle}
+                      onSetAutoSettleDisabled={store.setAutoSettleDisabled}
+                      onSnooze={handleSnooze}
+                      onRegenerateTitle={store.regenerateTitle}
+                      onRequestCustomSnooze={setCustomSnoozeThreadId}
+                      onRequestEditIssues={setIssueThreadId}
+                      onRequestEditProjectIcon={setIconProjectId}
+                      onToggleProjectScope={handleToggleProjectScope}
                     />
                   ))}
                 </ul>
@@ -459,23 +515,16 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
                         isActive={thread.id === activeThreadId}
                         isScopedToProject={scopedProjectId === thread.projectId}
                         isRegeneratingTitle={store.regeneratingTitleIds.has(thread.id)}
-                        nowMs={store.nowMs}
                         onNavigate={onNavigate}
-                        onRestore={() => store.unsettle(thread.id)}
-                        onSettle={() => handleSettle(thread.id)}
-                        onSetAutoSettleDisabled={(disabled) =>
-                          store.setAutoSettleDisabled(thread.id, disabled)
-                        }
-                        onSnooze={(until) => handleSnooze(thread.id, until)}
-                        onRegenerateTitle={() => store.regenerateTitle(thread.id)}
-                        onRequestCustomSnooze={() => setCustomSnoozeThreadId(thread.id)}
-                        onRequestEditIssues={() => setIssueThreadId(thread.id)}
-                        onRequestEditProjectIcon={() => setIconProjectId(thread.projectId)}
-                        onToggleProjectScope={() =>
-                          setScope((prev) =>
-                            prev === thread.projectId ? ALL_PROJECTS : thread.projectId,
-                          )
-                        }
+                        onRestore={store.unsettle}
+                        onSettle={handleSettle}
+                        onSetAutoSettleDisabled={store.setAutoSettleDisabled}
+                        onSnooze={handleSnooze}
+                        onRegenerateTitle={store.regenerateTitle}
+                        onRequestCustomSnooze={setCustomSnoozeThreadId}
+                        onRequestEditIssues={setIssueThreadId}
+                        onRequestEditProjectIcon={setIconProjectId}
+                        onToggleProjectScope={handleToggleProjectScope}
                       />
                     ))}
                   </ul>

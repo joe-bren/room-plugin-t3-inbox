@@ -8,9 +8,9 @@ import {
   discardThreadDraft,
   generateDraftId,
   getDraftById,
-  mirrorNativeRootCompose,
+  migrateNativeRootDraftIfAny,
   parkComposeDraft,
-  parkNativeRootDraftOnLeave,
+  registerNativeRootComposerHandle,
   setActiveComposeDraftId,
   syncComposeDraft,
   upsertThreadDraftPreview,
@@ -24,7 +24,10 @@ function fakeV195Handle(initial = "") {
       return current;
     },
     handle: {
-      text: current,
+      get text() {
+        return current;
+      },
+      attachmentCount: 0,
       clear() {
         current = "";
       },
@@ -42,7 +45,10 @@ function fakeModernHandle(initial = "") {
       return current;
     },
     handle: {
-      text: current,
+      get text() {
+        return current;
+      },
+      attachmentCount: 0,
       replace(next: { text: string }) {
         current = next.text;
       },
@@ -50,13 +56,23 @@ function fakeModernHandle(initial = "") {
   };
 }
 
-test("multiple T3 Compose drafts stay independent across switching, parking, and submitting", () => {
+test("multiple T3 Compose drafts stay independent and survive transient empty mount frames", () => {
   _resetDraftStoreForTests();
 
   const idA = generateDraftId();
   setActiveComposeDraftId(idA);
   syncComposeDraft({ draftId: idA, projectId: "proj_1", text: "First draft", attachmentCount: 0 });
   parkComposeDraft(idA);
+
+  // Reopening A with a transient empty frame-0 render MUST NOT delete A!
+  syncComposeDraft({
+    draftId: idA,
+    projectId: "proj_1",
+    text: "",
+    attachmentCount: 0,
+    allowEmptyDelete: false,
+  });
+  assert.equal(getDraftById(idA)?.text, "First draft");
 
   const idB = generateDraftId();
   setActiveComposeDraftId(idB);
@@ -78,22 +94,16 @@ test("multiple T3 Compose drafts stay independent across switching, parking, and
   assert.equal(getDraftById(idB), null);
 });
 
-test("native root compose parks into a yellow draft and clears via v195 clear() or modern replace()", () => {
+test("native root draft migrates into an isolated yellow draft and clears v195 or modern root handle", () => {
   _resetDraftStoreForTests();
 
   const v195 = fakeV195Handle("Native root draft");
-  mirrorNativeRootCompose({
-    handle: v195.handle,
-    projectId: "proj_1",
-    text: "Native root draft",
-    attachmentCount: 0,
-    isSubmitting: false,
-  });
+  registerNativeRootComposerHandle(v195.handle);
 
-  const parkedId = parkNativeRootDraftOnLeave();
-  assert.ok(parkedId);
-  assert.equal(getDraftById(parkedId)?.text, "Native root draft");
-  assert.equal(getDraftById(parkedId)?.needsInitialPromptSeed, true);
+  const migratedId = migrateNativeRootDraftIfAny("proj_1");
+  assert.ok(migratedId);
+  assert.equal(getDraftById(migratedId)?.text, "Native root draft");
+  assert.equal(getDraftById(migratedId)?.listed, true);
   assert.equal(v195.value, "");
 
   const modern = fakeModernHandle("Modern draft");
@@ -116,7 +126,6 @@ test("discarding an off-screen existing thread draft clears the retained handle"
   assert.equal(cleared, true);
   assert.equal(threadComp.value, "");
 
-  // Discarding a new-thread draft clears its handle too.
   const draftComp = fakeV195Handle("Oops draft");
   const id = generateDraftId();
   syncComposeDraft({
@@ -129,4 +138,30 @@ test("discarding an off-screen existing thread draft clears the retained handle"
   discardNewThreadDraft(id);
   assert.equal(getDraftById(id), null);
   assert.equal(draftComp.value, "");
+});
+
+import { matchDollarSkillTrigger, rankAndFilterSkills } from "./shared.ts";
+
+test("$ skill trigger matches skills, ignores prices, and ranks prefix matches first", () => {
+  assert.deepEqual(matchDollarSkillTrigger("$"), { start: 0, end: 1, query: "" });
+  assert.deepEqual(matchDollarSkillTrigger("Use $addy-perf"), {
+    start: 4,
+    end: 14,
+    query: "addy-perf",
+  });
+  assert.equal(matchDollarSkillTrigger("costs $50"), null);
+  assert.equal(matchDollarSkillTrigger("foo$bar"), null);
+
+  const ranked = rankAndFilterSkills(
+    [
+      { name: "t3-inbox", description: "Manage inbox performance", origin: "cloudroom" },
+      { name: "perf-audit", description: "Audit performance", origin: "user" },
+      { name: "addy-perf", description: "Optimize speed", origin: "user" },
+    ],
+    "perf",
+  );
+  assert.deepEqual(
+    ranked.map((s) => s.name),
+    ["perf-audit", "addy-perf", "t3-inbox"],
+  );
 });

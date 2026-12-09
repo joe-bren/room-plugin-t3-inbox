@@ -114,6 +114,100 @@ export interface ThreadGitDetails {
 
 export type OpenInAppTarget = "vscode" | "cursor" | "finder" | "terminal";
 
+export interface GitRefItem {
+  name: string;
+  isCurrent: boolean;
+  isRemote: boolean;
+  isWorktree: boolean;
+  worktreePath: string | null;
+}
+
+export interface ChildAgentSummary {
+  id: string;
+  title: string;
+  status: string;
+  runtimeStatus: string;
+  hasPendingInteraction: boolean;
+  isUnread: boolean;
+  isArchived: boolean;
+  isHidden: boolean;
+  providerId: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/**
+ * Parse `git worktree list --porcelain` into a map of short branch name -> canonical worktree path.
+ */
+export function parseGitWorktreePorcelain(output: string): Map<string, string> {
+  const map = new Map<string, string>();
+  let currentPath: string | null = null;
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      currentPath = null;
+      continue;
+    }
+    if (line.startsWith("worktree ")) {
+      currentPath = line.slice("worktree ".length).trim();
+    } else if (line.startsWith("branch ") && currentPath) {
+      const ref = line.slice("branch ".length).trim();
+      const shortName = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref;
+      if (shortName) map.set(shortName, currentPath);
+    }
+  }
+  return map;
+}
+
+/**
+ * Parse `git for-each-ref --format=%(HEAD)%09%(refname)%09%(refname:short)` into sorted T3 branch refs.
+ */
+export function parseGitForEachRef(params: {
+  forEachRefOutput: string;
+  worktreeByBranch: ReadonlyMap<string, string>;
+  currentRepoRoot: string;
+}): GitRefItem[] {
+  const refs: GitRefItem[] = [];
+  const seen = new Set<string>();
+  const cleanRoot = params.currentRepoRoot.replace(/\/+$/u, "");
+
+  for (const rawLine of params.forEachRefOutput.split(/\r?\n/)) {
+    if (!rawLine) continue;
+    const parts = rawLine.split("\t");
+    if (parts.length < 3) continue;
+    const headMarker = parts[0]?.trim() ?? "";
+    const fullRef = parts[1]?.trim() ?? "";
+    const shortName = parts[2]?.trim() ?? "";
+    if (!shortName || shortName === "HEAD" || shortName.endsWith("/HEAD")) continue;
+    if (seen.has(shortName)) continue;
+    seen.add(shortName);
+
+    const isRemote = fullRef.startsWith("refs/remotes/");
+    const isCurrent = !isRemote && headMarker === "*";
+    const wtPath = !isRemote ? (params.worktreeByBranch.get(shortName) ?? null) : null;
+    const cleanWt = wtPath ? wtPath.replace(/\/+$/u, "") : null;
+    const isWorktree = Boolean(cleanWt && cleanWt !== cleanRoot);
+
+    refs.push({
+      name: shortName,
+      isCurrent,
+      isRemote,
+      isWorktree,
+      worktreePath: isWorktree ? wtPath : null,
+    });
+  }
+
+  // Sort: current first, then secondary worktrees, then local branches, then remotes.
+  refs.sort((a, b) => {
+    const rank = (r: GitRefItem) => (r.isCurrent ? 0 : r.isWorktree ? 1 : !r.isRemote ? 2 : 3);
+    const diff = rank(a) - rank(b);
+    if (diff !== 0) return diff;
+    return 0; // Preserve git committerdate recency order within each bucket.
+  });
+
+  return refs;
+}
+
 /**
  * Parse NUL-delimited (`-z`) `git status --porcelain=v1 -b -z` and `git diff --numstat -z`
  * into structured T3 git details. Handles renames, spaces, and non-ASCII filenames accurately.

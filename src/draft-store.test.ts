@@ -253,7 +253,59 @@ test("allowProjectOverwrite: false protects Draft B saved project during navigat
   assert.equal(getDraftById(idB)?.projectId, "proj_C");
 });
 
-import { matchDollarSkillTrigger, parseGitDetailsOutput, rankAndFilterSkills } from "./shared.ts";
+import {
+  matchDollarSkillTrigger,
+  parseGitDetailsOutput,
+  parseGitForEachRef,
+  parseGitWorktreePorcelain,
+  rankAndFilterSkills,
+} from "./shared.ts";
+
+test("parseGitWorktreePorcelain and parseGitForEachRef classify current, worktree, remote, and plain local refs", () => {
+  const worktreeOut = [
+    "worktree /repo",
+    "HEAD abc123",
+    "branch refs/heads/master",
+    "",
+    "worktree /repo-wt-feat",
+    "HEAD def456",
+    "branch refs/heads/feat/details",
+    "",
+  ].join("\n");
+
+  const wtMap = parseGitWorktreePorcelain(worktreeOut);
+  assert.equal(wtMap.get("master"), "/repo");
+  assert.equal(wtMap.get("feat/details"), "/repo-wt-feat");
+
+  const forEachOut = [
+    " \trefs/heads/plain-local\tplain-local",
+    "*\trefs/heads/master\tmaster",
+    " \trefs/heads/feat/details\tfeat/details",
+    " \trefs/remotes/origin/HEAD\torigin/HEAD",
+    " \trefs/remotes/origin/main\torigin/main",
+  ].join("\n");
+
+  const refs = parseGitForEachRef({
+    forEachRefOutput: forEachOut,
+    worktreeByBranch: wtMap,
+    currentRepoRoot: "/repo",
+  });
+
+  assert.deepEqual(
+    refs.map((r) => ({
+      name: r.name,
+      current: r.isCurrent,
+      worktree: r.isWorktree,
+      remote: r.isRemote,
+    })),
+    [
+      { name: "master", current: true, worktree: false, remote: false },
+      { name: "feat/details", current: false, worktree: true, remote: false },
+      { name: "plain-local", current: false, worktree: false, remote: false },
+      { name: "origin/main", current: false, worktree: false, remote: true },
+    ],
+  );
+});
 
 test("parseGitDetailsOutput parses real NUL-delimited (-z) renames, non-ASCII paths, and unborn headers", () => {
   // Real `git status --porcelain=v1 -b -unormal -z` format:

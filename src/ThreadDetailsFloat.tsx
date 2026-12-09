@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
@@ -17,7 +17,6 @@ import {
 import { cn } from "@/lib/utils";
 import { usePortalScopeProps } from "../lib/portal-scope";
 import type { t3InboxRpcContract } from "../server";
-import { ChildThreadRow } from "./HeaderChips";
 import { isThreadWorking, parentOf, threadDisplayTitle } from "./inbox-model";
 import { IssueDialog, IssueStateIcon } from "./IssueDialog";
 import {
@@ -26,11 +25,15 @@ import {
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  CircleDashedIcon,
   CloudIcon,
   CopyIcon,
   CursorLogoIcon,
   ExternalLinkIcon,
   FileDiffIcon,
+  FinderLogoIcon,
   FolderGit2Icon,
   FolderIcon,
   GitBranchIcon,
@@ -41,12 +44,14 @@ import {
   GitPullRequestIcon,
   LaptopIcon,
   LinuxIcon,
+  MessageCircleQuestionIcon,
   MonitorIcon,
-  PanelRightIcon,
   PlayIcon,
   PlusIcon,
   RefreshCwIcon,
+  SearchIcon,
   ServerIcon,
+  SquareMenuIcon,
   TerminalIcon,
   Trash2Icon,
   TriangleAlertIcon,
@@ -55,6 +60,8 @@ import {
 import {
   classifyHostMachine,
   detectIssueKeysFromText,
+  type ChildAgentSummary,
+  type GitRefItem,
   type HostMachineKind,
   type OpenInAppTarget,
   type ProjectScriptRecord,
@@ -63,20 +70,24 @@ import {
 } from "./shared";
 import { useT3InboxStore } from "./use-t3-inbox-store";
 
-// T3 Code floating card geometry (fits 13"/14" MacBook Pros with sidebar open; hides on split/panel).
+// Floating card geometry:
+// Cloudroom's centered chat column is ~768px wide. Requiring >= 1140px guarantees comfortable
+// right-side breathing room for the 264px card without overlapping chat messages.
+// Below 1140px OR whenever Cloudroom's right side panel opens, the inline card hides and the
+// "Thread details" button takes over cleanly in the header.
 const CARD_WIDTH = 264;
 const CARD_GAP = 12;
-const MIN_INLINE_PANE_WIDTH = 900;
-const MIN_INLINE_PANE_HEIGHT = 320;
+const MIN_INLINE_PANE_WIDTH = 1140;
+const MIN_INLINE_PANE_HEIGHT = 340;
 const INLINE_OPEN_STORAGE_KEY = "room-plugin-t3-inbox:thread-details-inline-open";
-const PREFERRED_EDITOR_STORAGE_KEY = "room-plugin-t3-inbox:preferred-editor";
+const PREFERRED_OPEN_TARGET_STORAGE_KEY = "room-plugin-t3-inbox:preferred-editor";
 
 // Exact T3 Code panel row tokens (threadDetailsPanelStyles.ts).
 const ROW_HOVER = "hover:bg-black/[0.04] dark:hover:bg-white/[0.08]";
 const ROW_BASE = `flex h-8 w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium text-foreground/85 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring ${ROW_HOVER}`;
 const ROW_ICON = "size-4 shrink-0 text-muted-foreground";
 
-type PreferredEditor = "vscode" | "cursor";
+type PreferredOpenTarget = "vscode" | "cursor" | "finder";
 
 function readStoredInlineOpen(): boolean {
   if (typeof window === "undefined") return true;
@@ -97,21 +108,21 @@ function writeStoredInlineOpen(open: boolean) {
   }
 }
 
-function readPreferredEditor(): PreferredEditor {
+function readPreferredOpenTarget(): PreferredOpenTarget {
   if (typeof window === "undefined") return "vscode";
   try {
-    return window.localStorage.getItem(PREFERRED_EDITOR_STORAGE_KEY) === "cursor"
-      ? "cursor"
-      : "vscode";
+    const raw = window.localStorage.getItem(PREFERRED_OPEN_TARGET_STORAGE_KEY);
+    if (raw === "cursor" || raw === "finder" || raw === "vscode") return raw;
+    return "vscode";
   } catch {
     return "vscode";
   }
 }
 
-function writePreferredEditor(editor: PreferredEditor) {
+function writePreferredOpenTarget(target: PreferredOpenTarget) {
   if (typeof window === "undefined") return;
   try {
-    window.localStorage.setItem(PREFERRED_EDITOR_STORAGE_KEY, editor);
+    window.localStorage.setItem(PREFERRED_OPEN_TARGET_STORAGE_KEY, target);
   } catch {
     // Ignore storage errors.
   }
@@ -137,7 +148,6 @@ function findThreadHeaderElement(anchor: HTMLElement | null): HTMLElement | null
   if (!anchor) return null;
   const semanticHeader = anchor.closest<HTMLElement>("header");
   if (semanticHeader) return semanticHeader;
-  // Walk up to find the top header row spanning this thread pane.
   let el: HTMLElement | null = anchor.parentElement;
   let candidate: HTMLElement | null = null;
   for (let depth = 0; depth < 8 && el; depth++) {
@@ -162,8 +172,8 @@ function isRectInViewport(rect: DOMRect): boolean {
 
 function isCloudroomRightPanelOpen(headerEl: HTMLElement | null): boolean {
   if (typeof document === "undefined") return false;
-  // Cloudroom keeps the closed right-panel drawer mounted off-screen (x > window.innerWidth)
-  // with offsetParent !== null! Check actual viewport intersection + this header's own toggle.
+  // Cloudroom keeps closed right-panel drawers mounted off-screen (x > window.innerWidth)
+  // with offsetParent !== null; verify viewport intersection + this header's own toggle.
   if (headerEl) {
     const showBtn = headerEl.querySelector<HTMLElement>(
       'button[aria-label*="Show right panel" i][aria-expanded="false"]',
@@ -192,6 +202,7 @@ interface FloatingPlacement {
   right: number;
   maxHeight: number;
   canFloatInline: boolean;
+  sidePanelOpen: boolean;
 }
 
 function useThreadPanePlacement(
@@ -204,6 +215,7 @@ function useThreadPanePlacement(
     right: CARD_GAP,
     maxHeight: 520,
     canFloatInline: false,
+    sidePanelOpen: false,
   });
 
   useLayoutEffect(() => {
@@ -218,6 +230,17 @@ function useThreadPanePlacement(
     if (!headerEl) return undefined;
     const paneEl = headerEl.parentElement;
 
+    // Replace Cloudroom's misplaced floating "Side chat" button cleanly while mounted,
+    // restoring it on unmount so the top-right corner stays crisp for Thread Details.
+    const hiddenSideChatButtons = new Map<HTMLElement, string>();
+    const suppressSideChatButton = () => {
+      const btn = headerEl.querySelector<HTMLElement>('button[aria-label="Side chat"]');
+      if (btn && !hiddenSideChatButtons.has(btn)) {
+        hiddenSideChatButtons.set(btn, btn.style.display);
+        btn.style.display = "none";
+      }
+    };
+
     let disposed = false;
     let rafId: number | null = null;
     let interactionTimerId: number | null = null;
@@ -225,6 +248,8 @@ function useThreadPanePlacement(
     const measure = () => {
       rafId = null;
       if (disposed || !headerEl.isConnected) return;
+
+      suppressSideChatButton();
 
       const headerRect = headerEl.getBoundingClientRect();
       const paneRect = paneEl ? paneEl.getBoundingClientRect() : headerRect;
@@ -235,18 +260,7 @@ function useThreadPanePlacement(
         : window.innerHeight - headerRect.top;
       const sidePanelOpen = isCloudroomRightPanelOpen(headerEl);
 
-      // Avoid overlapping Cloudroom's optional floating Side Chat icon below the header's right edge.
-      const sideChatBtn = headerEl.querySelector<HTMLElement>('button[aria-label="Side chat"]');
-      const sideChatRect =
-        sideChatBtn && sideChatBtn.offsetParent !== null
-          ? sideChatBtn.getBoundingClientRect()
-          : null;
-
-      const top = Math.round(
-        sideChatRect && sideChatRect.bottom > headerRect.bottom
-          ? sideChatRect.bottom + 8
-          : headerRect.bottom + CARD_GAP,
-      );
+      const top = Math.round(headerRect.bottom + CARD_GAP);
       const right = Math.max(CARD_GAP, Math.round(window.innerWidth - headerRect.right + CARD_GAP));
       const availableBottom = paneWrapsTimeline
         ? Math.min(window.innerHeight, paneRect.bottom)
@@ -262,13 +276,14 @@ function useThreadPanePlacement(
       setPlacement((prev) => {
         if (
           prev.canFloatInline === canFloatInline &&
+          prev.sidePanelOpen === sidePanelOpen &&
           prev.top === top &&
           prev.right === right &&
           Math.abs(prev.maxHeight - maxHeight) < 4
         ) {
           return prev;
         }
-        return { top, right, maxHeight, canFloatInline };
+        return { top, right, maxHeight, canFloatInline, sidePanelOpen };
       });
     };
 
@@ -326,6 +341,10 @@ function useThreadPanePlacement(
       window.removeEventListener("resize", scheduleMeasure);
       document.removeEventListener("click", handleClick, { capture: true });
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
+      for (const [btn, prevDisplay] of hiddenSideChatButtons.entries()) {
+        if (btn.isConnected) btn.style.display = prevDisplay;
+      }
+      hiddenSideChatButtons.clear();
     };
   }, [anchorEl, enabled, isCompactViewport]);
 
@@ -359,13 +378,22 @@ function pullRequestSummary(pr: PluginSidebarPullRequest) {
   };
 }
 
+function isChildAgentWorking(child: ChildAgentSummary): boolean {
+  return (
+    child.status === "active" ||
+    child.status === "starting" ||
+    child.status === "stopping" ||
+    child.runtimeStatus === "provisioning" ||
+    child.runtimeStatus === "waiting-for-host"
+  );
+}
+
 /**
  * 1-to-1 T3 Code floating Thread Details Card inside Cloudroom chat threads.
  *
- * - Floats top-right over wide chat panes (`>= 996px`) when Cloudroom's right side panel is closed.
- * - Automatically hides the instant the window narrows or Cloudroom's right side panel opens.
- * - Clicking the header toggle button shows/hides inline when wide, or opens the exact same card
- *   as a Popover when narrow or when the side panel is open.
+ * - Floats top-right over wide chat panes (`>= 1140px`) when Cloudroom's right side panel is closed.
+ * - Automatically hides whenever the window narrows or Cloudroom's right side panel opens,
+ *   showing a clean "Thread details" button in the header that pops open the card on demand.
  */
 export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThreadHeaderActionProps) {
   const { threads, projects } = useSidebarThreads();
@@ -382,13 +410,13 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
   const [anchorEl, setAnchorEl] = useState<HTMLButtonElement | null>(null);
   const [inlineOpen, setInlineOpen] = useState<boolean>(readStoredInlineOpen);
   const [popoverOpen, setPopoverOpen] = useState(false);
-  const [preferredEditor, setPreferredEditor] = useState<PreferredEditor>(readPreferredEditor);
+  const [preferredTarget, setPreferredTarget] = useState<PreferredOpenTarget>(readPreferredOpenTarget);
   const [issueDialogOpen, setIssueDialogOpen] = useState(false);
 
   const placement = useThreadPanePlacement(anchorEl, showThreadDetailsCard, isCompactViewport);
   const mode = placement.canFloatInline ? "inline" : "popover";
 
-  // Close popover automatically when switching back into inline floating mode (exact T3 rule).
+  // Close popover automatically when transitioning back into inline floating mode (exact T3 rule).
   useLayoutEffect(() => {
     if (mode === "inline" && popoverOpen) {
       setPopoverOpen(false);
@@ -404,12 +432,53 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     [projects, thread],
   );
 
-  // Include ALL child threads (both visible and hidden helper/council threads, matching T3 "Previous agents").
-  const childThreads = useMemo(() => {
-    return threads
-      .filter((t) => !t.isArchived && t.parentThreadId === threadId)
-      .sort((a, b) => b.createdAt - a.createdAt);
-  }, [threads, threadId]);
+  // Fetch ALL child/subagent threads from server (includes hidden Council/worker threads & archived!).
+  const [serverChildren, setServerChildren] = useState<readonly ChildAgentSummary[]>(EMPTY_CHILDREN);
+  const childrenReqSeqRef = useRef(0);
+
+  const fetchThreadChildren = useCallback(async () => {
+    const seq = ++childrenReqSeqRef.current;
+    try {
+      const res = await rpc.call("listThreadChildren", { threadId });
+      if (childrenReqSeqRef.current === seq) {
+        setServerChildren(res.children);
+      }
+    } catch {
+      // Keep prior snapshot on transient error.
+    }
+  }, [rpc, threadId]);
+
+  useEffect(() => {
+    childrenReqSeqRef.current += 1;
+    setServerChildren(EMPTY_CHILDREN);
+    void fetchThreadChildren();
+  }, [threadId, fetchThreadChildren]);
+
+  // Merge server children (hidden + archived + open) with live sidebar children so active statuses
+  // update in real time without losing hidden/Council subagents!
+  const childAgents = useMemo<ChildAgentSummary[]>(() => {
+    const byId = new Map<string, ChildAgentSummary>();
+    for (const c of serverChildren) {
+      byId.set(c.id, c);
+    }
+    for (const t of threads) {
+      if (t.parentThreadId !== threadId) continue;
+      byId.set(t.id, {
+        id: t.id,
+        title: threadDisplayTitle(t),
+        status: t.status,
+        runtimeStatus: t.runtimeStatus,
+        hasPendingInteraction: t.hasPendingInteraction || t.indicator === "waiting-for-input",
+        isUnread: t.isUnread || t.indicator === "unread-success",
+        isArchived: t.isArchived,
+        isHidden: t.isHidden,
+        providerId: t.providerId,
+        createdAt: t.createdAt,
+        updatedAt: t.updatedAt,
+      });
+    }
+    return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+  }, [serverChildren, threads, threadId]);
 
   const parentThread = useMemo(() => parentOf(threads, threadId), [threads, threadId]);
 
@@ -468,7 +537,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
           setGitDetails(res);
         }
       } catch {
-        // Keep previous git snapshot on transient error if still same request.
+        // Keep previous snapshot on transient error if still same request.
       } finally {
         if (gitReqSeqRef.current === reqSeq) {
           setGitLoading(false);
@@ -485,13 +554,16 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     setGitLoading(false);
   }, [threadId, workspacePath, hostMeta.isLocal]);
 
-  // Fetch when card becomes visible or workspacePath changes.
+  // Fetch git details & refresh child agents whenever the card becomes visible.
   useEffect(() => {
-    if (!isCardVisible || !workspacePath || !hostMeta.isLocal) return;
-    void fetchGitDetails(false);
-  }, [isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails]);
+    if (!isCardVisible) return;
+    void fetchThreadChildren();
+    if (workspacePath && hostMeta.isLocal) {
+      void fetchGitDetails(false);
+    }
+  }, [isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails, fetchThreadChildren]);
 
-  // Refresh immediately when THIS thread's agent finishes a turn (working -> idle).
+  // Refresh git & children immediately when THIS thread's agent finishes a turn (working -> idle).
   const prevWorkingRef = useRef<{ threadId: string; working: boolean }>({
     threadId,
     working: false,
@@ -500,26 +572,25 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
   useEffect(() => {
     const prev = prevWorkingRef.current;
     prevWorkingRef.current = { threadId, working: workingNow };
-    if (
-      prev.threadId === threadId &&
-      prev.working &&
-      !workingNow &&
-      isCardVisible &&
-      workspacePath &&
-      hostMeta.isLocal
-    ) {
-      void fetchGitDetails(true);
+    if (prev.threadId === threadId && prev.working && !workingNow) {
+      void fetchThreadChildren();
+      if (isCardVisible && workspacePath && hostMeta.isLocal) {
+        void fetchGitDetails(true);
+      }
     }
-  }, [threadId, workingNow, isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails]);
+  }, [threadId, workingNow, isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails, fetchThreadChildren]);
 
   useEffect(() => {
-    if (!isCardVisible || !workspacePath || !hostMeta.isLocal) return undefined;
+    if (!isCardVisible) return undefined;
     const onFocus = () => {
-      void fetchGitDetails(false);
+      void fetchThreadChildren();
+      if (workspacePath && hostMeta.isLocal) {
+        void fetchGitDetails(false);
+      }
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails]);
+  }, [isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails, fetchThreadChildren]);
 
   const manualIssues = store.issuesByThreadId.get(threadId) ?? EMPTY_ISSUES;
   const allIssues = useMemo(() => {
@@ -552,11 +623,11 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     : EMPTY_SCRIPTS;
 
   const handleOpenIn = useCallback(
-    async (target: OpenInAppTarget) => {
+    async (target: OpenInAppTarget, remember = false) => {
       if (!workspacePath) return;
-      if (target === "vscode" || target === "cursor") {
-        setPreferredEditor(target);
-        writePreferredEditor(target);
+      if (remember && (target === "vscode" || target === "cursor" || target === "finder")) {
+        setPreferredTarget(target);
+        writePreferredOpenTarget(target);
       }
       try {
         await rpc.call("openInApp", { threadId, app: target });
@@ -643,6 +714,41 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     [rpc, threadId, workspacePath, gitDetails?.files, fetchGitDetails],
   );
 
+  const handleListRefs = useCallback(async (): Promise<GitRefItem[]> => {
+    try {
+      const res = await rpc.call("listGitRefs", { threadId });
+      return res.refs;
+    } catch {
+      return [];
+    }
+  }, [rpc, threadId]);
+
+  const handleCheckoutRef = useCallback(
+    async (ref: GitRefItem): Promise<boolean> => {
+      if (ref.isCurrent) return true;
+      if (ref.isWorktree) {
+        toast.message(`“${ref.name}” is checked out in another worktree`, {
+          description: ref.worktreePath ?? undefined,
+        });
+        return false;
+      }
+      try {
+        const res = await rpc.call("checkoutGitRef", {
+          threadId,
+          name: ref.name,
+          isRemote: ref.isRemote,
+        });
+        toast.success(`Switched to ${res.branch}`);
+        void fetchGitDetails(true);
+        return true;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `Could not switch to ${ref.name}`);
+        return false;
+      }
+    },
+    [rpc, threadId, fetchGitDetails],
+  );
+
   const handleToggleButtonClick = () => {
     if (mode === "inline") {
       setInlineOpen((prev) => {
@@ -657,14 +763,12 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
 
   if (!thread) return null;
 
-  const failedChildCount = childThreads.filter(
-    (c) => c.runtimeStatus === "error" || c.indicator === "unread-error",
+  const failedChildCount = childAgents.filter(
+    (c) => c.runtimeStatus === "error" || c.status === "failed",
   ).length;
   const workingChildCount =
-    childThreads.filter((c) => isThreadWorking(c)).length + thread.activity.backgroundAgents;
-  const inputChildCount = childThreads.filter(
-    (c) => c.hasPendingInteraction || c.indicator === "waiting-for-input",
-  ).length;
+    childAgents.filter((c) => isChildAgentWorking(c)).length + thread.activity.backgroundAgents;
+  const inputChildCount = childAgents.filter((c) => c.hasPendingInteraction).length;
   const hasAttentionDot =
     !isCardVisible && (failedChildCount > 0 || inputChildCount > 0 || workingChildCount > 0);
 
@@ -675,13 +779,13 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
       projectIsPersonal={project?.isPersonal === true}
       hostMeta={hostMeta}
       workspacePath={workspacePath}
-      preferredEditor={preferredEditor}
+      preferredTarget={preferredTarget}
       gitDetails={gitDetails}
       gitLoading={gitLoading}
       pullRequest={pullRequest}
       allIssues={allIssues}
       projectScripts={projectScripts}
-      childThreads={childThreads}
+      childAgents={childAgents}
       parentThread={parentThread}
       failedChildCount={failedChildCount}
       workingChildCount={workingChildCount}
@@ -689,6 +793,8 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
       onOpenIn={handleOpenIn}
       onCopyText={handleCopyText}
       onRefreshGit={() => void fetchGitDetails(true)}
+      onListRefs={handleListRefs}
+      onCheckoutRef={handleCheckoutRef}
       onCommit={handleCommit}
       onOpenChangedFile={handleOpenChangedFile}
       onOpenUrl={(url) => navigate.openUrl(url)}
@@ -705,6 +811,11 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
       }}
     />
   );
+
+  // When the floating card is hidden (small screen OR right side panel open), show the labelled
+  // "Thread details" button cleanly in the header bar; when floating inline, show the subtle T3
+  // square-menu icon button (matching T3 Code's top-right header toggle).
+  const showLabelledButton = mode === "popover" && !isCompactViewport;
 
   return (
     <>
@@ -724,28 +835,33 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
                 handleToggleButtonClick();
               }
             }}
-            aria-label={isCardVisible ? "Hide thread details" : "Show thread details"}
+            aria-label="Thread details"
             aria-pressed={mode === "inline" ? inlineOpen : popoverOpen}
             title={
               mode === "inline"
                 ? inlineOpen
-                  ? "Hide T3 Thread Details card"
-                  : "Show T3 Thread Details card"
+                  ? "Hide thread details"
+                  : "Show thread details"
                 : "Thread details"
             }
             className={cn(
-              "relative inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border text-muted-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "relative inline-flex h-7 cursor-pointer items-center justify-center rounded-md border text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              showLabelledButton ? "gap-1.5 px-2.5" : "w-7",
               isCardVisible
-                ? "border-border bg-accent/80 text-foreground"
-                : "border-transparent hover:bg-accent hover:text-foreground",
+                ? "border-border bg-accent text-foreground shadow-2xs"
+                : showLabelledButton
+                  ? "border-border/75 bg-card/80 text-foreground/85 hover:bg-accent hover:text-foreground"
+                  : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground",
             )}
           >
-            <PanelRightIcon className="size-3.5" />
+            <SquareMenuIcon className="size-3.5 shrink-0" />
+            {showLabelledButton ? <span className="whitespace-nowrap">Thread details</span> : null}
             {hasAttentionDot ? (
               <span
                 aria-hidden
                 className={cn(
-                  "absolute right-1 top-1 size-1.5 rounded-full",
+                  "size-1.5 shrink-0 rounded-full",
+                  showLabelledButton ? "ml-0.5" : "absolute right-1 top-1",
                   failedChildCount > 0
                     ? "bg-destructive"
                     : inputChildCount > 0
@@ -763,6 +879,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
             side="bottom"
             align="end"
             sideOffset={8}
+            collisionPadding={12}
             onContextMenu={(e) => e.stopPropagation()}
             className="z-50 overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground shadow-2xl backdrop-blur-md outline-none"
             style={{ width: CARD_WIDTH, maxHeight: "min(calc(100dvh - 6rem), 680px)" }}
@@ -772,7 +889,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
         </PopoverPrimitive.Portal>
       </PopoverPrimitive.Root>
 
-      {/* Inline floating card — rendered ONLY when pane is wide enough AND right side panel is closed */}
+      {/* Inline floating card — rendered ONLY when pane >= 1140px AND right side panel is closed */}
       {mode === "inline" && inlineOpen && typeof document !== "undefined"
         ? createPortal(
             <aside
@@ -788,10 +905,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
               }}
               className="z-30 overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground shadow-2xl backdrop-blur-md"
             >
-              <div
-                className="overflow-y-auto"
-                style={{ maxHeight: placement.maxHeight }}
-              >
+              <div className="overflow-y-auto" style={{ maxHeight: placement.maxHeight }}>
                 {cardBody}
               </div>
             </aside>,
@@ -817,19 +931,32 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
 
 const EMPTY_ISSUES: readonly ThreadIssueRecord[] = [];
 const EMPTY_SCRIPTS: readonly ProjectScriptRecord[] = [];
+const EMPTY_CHILDREN: readonly ChildAgentSummary[] = [];
+
+function PrimaryOpenInIcon({ target, className }: { target: PreferredOpenTarget; className?: string }) {
+  if (target === "cursor") return <CursorLogoIcon className={cn("text-foreground", className)} />;
+  if (target === "finder") return <FinderLogoIcon className={className} />;
+  return <VsCodeLogoIcon className={className} />;
+}
+
+function primaryOpenInLabel(target: PreferredOpenTarget): string {
+  if (target === "cursor") return "Open in Cursor";
+  if (target === "finder") return "Open in Finder";
+  return "Open in VS Code";
+}
 
 function ThreadDetailsCardBody({
   thread,
   projectIsPersonal,
   hostMeta,
   workspacePath,
-  preferredEditor,
+  preferredTarget,
   gitDetails,
   gitLoading,
   pullRequest,
   allIssues,
   projectScripts,
-  childThreads,
+  childAgents,
   parentThread,
   failedChildCount,
   workingChildCount,
@@ -837,6 +964,8 @@ function ThreadDetailsCardBody({
   onOpenIn,
   onCopyText,
   onRefreshGit,
+  onListRefs,
+  onCheckoutRef,
   onCommit,
   onOpenChangedFile,
   onOpenUrl,
@@ -850,20 +979,22 @@ function ThreadDetailsCardBody({
   projectIsPersonal: boolean;
   hostMeta: { name: string; kind: HostMachineKind; isLocal: boolean; isCloud: boolean };
   workspacePath: string | null;
-  preferredEditor: PreferredEditor;
+  preferredTarget: PreferredOpenTarget;
   gitDetails: ThreadGitDetails | null;
   gitLoading: boolean;
   pullRequest: PluginSidebarPullRequest | null;
   allIssues: readonly ThreadIssueRecord[];
   projectScripts: readonly ProjectScriptRecord[];
-  childThreads: readonly PluginSidebarThread[];
+  childAgents: readonly ChildAgentSummary[];
   parentThread: PluginSidebarThread | null;
   failedChildCount: number;
   workingChildCount: number;
   inputChildCount: number;
-  onOpenIn: (target: OpenInAppTarget) => void;
+  onOpenIn: (target: OpenInAppTarget, remember?: boolean) => void;
   onCopyText: (value: string, label: string) => void;
   onRefreshGit: () => void;
+  onListRefs: () => Promise<GitRefItem[]>;
+  onCheckoutRef: (ref: GitRefItem) => Promise<boolean>;
   onCommit: (message: string, push: boolean) => Promise<boolean>;
   onOpenChangedFile: (relPath: string) => void;
   onOpenUrl: (url: string) => void;
@@ -890,7 +1021,7 @@ function ThreadDetailsCardBody({
   const isGitRepo = gitDetails?.isGitRepo === true;
   const hasVersionControlSection =
     Boolean(branchName) || isGitRepo || pullRequest !== null || allIssues.length > 0;
-  const totalAgentsCount = childThreads.length + thread.activity.backgroundAgents;
+  const totalAgentsCount = childAgents.length + thread.activity.backgroundAgents;
   const hasAgentsSection = totalAgentsCount > 0 || parentThread !== null;
 
   const prInfo = pullRequest ? pullRequestSummary(pullRequest) : null;
@@ -936,7 +1067,7 @@ function ThreadDetailsCardBody({
 
   return (
     <div className="flex flex-col select-none">
-      {/* SECTION 1: Machine, Open in VS Code, Project scripts */}
+      {/* SECTION 1: Machine, Open in VS Code / Cursor / Finder, Project scripts */}
       <div className="flex flex-col p-2">
         {/* Machine + Folder row */}
         <div className="flex h-8 min-w-0 items-center gap-1 rounded-lg pl-2.5 pr-1 text-[13px] font-medium text-foreground/85">
@@ -945,10 +1076,14 @@ function ThreadDetailsCardBody({
           {workspacePath ? (
             <button
               type="button"
-              title={hostMeta.isLocal ? `Reveal in Finder (${workspacePath})` : `Copy path (${workspacePath})`}
+              title={
+                hostMeta.isLocal
+                  ? `Reveal in Finder (${workspacePath})`
+                  : `Copy path (${workspacePath})`
+              }
               aria-label={hostMeta.isLocal ? "Reveal folder in Finder" : "Copy workspace path"}
               onClick={() => {
-                if (hostMeta.isLocal) onOpenIn("finder");
+                if (hostMeta.isLocal) onOpenIn("finder", false);
                 else onCopyText(workspacePath, "workspace path");
               }}
               className={cn(
@@ -961,24 +1096,20 @@ function ThreadDetailsCardBody({
           ) : null}
         </div>
 
-        {/* Open in VS Code split button */}
+        {/* Open in VS Code / Cursor / Finder split button with official logos */}
         {workspacePath && hostMeta.isLocal ? (
           <div className="group/details-split flex w-full items-center rounded-lg">
             <button
               type="button"
-              onClick={() => onOpenIn(preferredEditor)}
+              onClick={() => onOpenIn(preferredTarget, false)}
               className={cn(
                 "flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-l-lg px-2.5 text-left text-[13px] font-medium text-foreground/85 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 ROW_HOVER,
               )}
             >
-              {preferredEditor === "cursor" ? (
-                <CursorLogoIcon className="size-4 shrink-0 text-foreground/80" />
-              ) : (
-                <VsCodeLogoIcon className="size-4 shrink-0" />
-              )}
+              <PrimaryOpenInIcon target={preferredTarget} className="size-4 shrink-0" />
               <span className="min-w-0 flex-1 truncate">
-                {preferredEditor === "cursor" ? "Open in Cursor" : "Open in VS Code"}
+                {primaryOpenInLabel(preferredTarget)}
               </span>
             </button>
             <span
@@ -1007,34 +1138,41 @@ function ThreadDetailsCardBody({
                   className="z-50 min-w-44 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none"
                 >
                   <DropdownMenu.Item
-                    onSelect={() => onOpenIn("vscode")}
+                    onSelect={() => onOpenIn("vscode", true)}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
                   >
-                    <VsCodeLogoIcon className="size-3.5 shrink-0" />
+                    <VsCodeLogoIcon className="size-4 shrink-0" />
                     <span className="flex-1">VS Code</span>
-                    {preferredEditor === "vscode" ? <CheckIcon className="size-3 text-primary" /> : null}
+                    {preferredTarget === "vscode" ? (
+                      <CheckIcon className="size-3 text-primary" />
+                    ) : null}
                   </DropdownMenu.Item>
                   <DropdownMenu.Item
-                    onSelect={() => onOpenIn("cursor")}
+                    onSelect={() => onOpenIn("cursor", true)}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
                   >
-                    <CursorLogoIcon className="size-3.5 shrink-0" />
+                    <CursorLogoIcon className="size-4 shrink-0 text-foreground" />
                     <span className="flex-1">Cursor</span>
-                    {preferredEditor === "cursor" ? <CheckIcon className="size-3 text-primary" /> : null}
+                    {preferredTarget === "cursor" ? (
+                      <CheckIcon className="size-3 text-primary" />
+                    ) : null}
                   </DropdownMenu.Item>
                   <DropdownMenu.Item
-                    onSelect={() => onOpenIn("finder")}
+                    onSelect={() => onOpenIn("finder", true)}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
                   >
-                    <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span>Reveal in Finder</span>
+                    <FinderLogoIcon className="size-4 shrink-0" />
+                    <span className="flex-1">Finder</span>
+                    {preferredTarget === "finder" ? (
+                      <CheckIcon className="size-3 text-primary" />
+                    ) : null}
                   </DropdownMenu.Item>
                   <DropdownMenu.Item
-                    onSelect={() => onOpenIn("terminal")}
+                    onSelect={() => onOpenIn("terminal", false)}
                     className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
                   >
-                    <TerminalIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span>Open in Terminal</span>
+                    <TerminalIcon className="size-4 shrink-0 text-muted-foreground" />
+                    <span>Terminal</span>
                   </DropdownMenu.Item>
                   <DropdownMenu.Separator className="my-1 h-px bg-border" />
                   <DropdownMenu.Item
@@ -1153,64 +1291,22 @@ function ThreadDetailsCardBody({
         ) : null}
       </div>
 
-      {/* SECTION 2: Git branch, PR & Issues, Commit, Changes */}
+      {/* SECTION 2: Git branch search picker, PR & Issues, Commit, Changes */}
       {hasVersionControlSection ? (
         <div className="flex flex-col border-t border-border/65 p-2">
-          {/* Branch row */}
           {branchName ? (
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger asChild>
-                <button type="button" className={ROW_BASE}>
-                  {thread.environment?.isWorktree ? (
-                    <FolderGit2Icon className={ROW_ICON} />
-                  ) : (
-                    <GitBranchIcon className={ROW_ICON} />
-                  )}
-                  <span className="min-w-0 flex-1 truncate">{branchName}</span>
-                  {gitDetails && (gitDetails.ahead > 0 || gitDetails.behind > 0) ? (
-                    <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
-                      {gitDetails.ahead > 0 ? `↑${gitDetails.ahead}` : ""}
-                      {gitDetails.ahead > 0 && gitDetails.behind > 0 ? " " : ""}
-                      {gitDetails.behind > 0 ? `↓${gitDetails.behind}` : ""}
-                    </span>
-                  ) : null}
-                  <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
-                </button>
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.Content
-                  {...portalScopeProps}
-                  side="bottom"
-                  align="end"
-                  sideOffset={4}
-                  className="z-50 min-w-44 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none"
-                >
-                  <DropdownMenu.Item
-                    onSelect={() => onCopyText(branchName, "branch name")}
-                    className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
-                  >
-                    <CopyIcon className="size-3.5 text-muted-foreground" />
-                    <span>Copy branch name</span>
-                  </DropdownMenu.Item>
-                  {hostMeta.isLocal && workspacePath ? (
-                    <DropdownMenu.Item
-                      onSelect={onRefreshGit}
-                      className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
-                    >
-                      <RefreshCwIcon className="size-3.5 text-muted-foreground" />
-                      <span>Refresh git status</span>
-                    </DropdownMenu.Item>
-                  ) : null}
-                  <DropdownMenu.Item
-                    onSelect={onOpenIssueDialog}
-                    className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
-                  >
-                    <PlusIcon className="size-3.5 text-muted-foreground" />
-                    <span>Link issue…</span>
-                  </DropdownMenu.Item>
-                </DropdownMenu.Content>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Root>
+            <BranchSearchPopover
+              branchName={branchName}
+              isWorktree={thread.environment?.isWorktree === true}
+              ahead={gitDetails?.ahead ?? 0}
+              behind={gitDetails?.behind ?? 0}
+              canSearchRefs={hostMeta.isLocal && isGitRepo}
+              onListRefs={onListRefs}
+              onSelectRef={onCheckoutRef}
+              onCopyBranch={() => onCopyText(branchName, "branch name")}
+              onRefreshGit={onRefreshGit}
+              onOpenIssueDialog={onOpenIssueDialog}
+            />
           ) : null}
 
           {/* Attached Pull Request */}
@@ -1238,7 +1334,7 @@ function ThreadDetailsCardBody({
             </button>
           ) : null}
 
-          {/* Linked / Detected Issues (matches T3 screenshot: title + FUL-77 + Show N more) */}
+          {/* Linked / Detected Issues */}
           {visibleIssues.map((issue) => (
             <button
               key={issue.id}
@@ -1447,7 +1543,7 @@ function ThreadDetailsCardBody({
         </div>
       ) : null}
 
-      {/* SECTION 3: Previous agents / Subagents (matches T3 screenshot: Bot + Previous agents + 3 failed + 21 + >) */}
+      {/* SECTION 3: Previous agents (ALL child/subagent threads including hidden Council delegates!) */}
       {hasAgentsSection ? (
         <div className="flex flex-col border-t border-border/65 p-2">
           <button
@@ -1504,14 +1600,14 @@ function ThreadDetailsCardBody({
                 </button>
               ) : null}
               <ul className="flex flex-col gap-0.5">
-                {childThreads.map((child) => (
-                  <ChildThreadRow
+                {childAgents.map((child) => (
+                  <ChildAgentSummaryRow
                     key={child.id}
                     child={child}
                     onSelect={(split) => onNavigateThread(child.id, split)}
                   />
                 ))}
-                {childThreads.length === 0 && thread.activity.backgroundAgents > 0 ? (
+                {childAgents.length === 0 && thread.activity.backgroundAgents > 0 ? (
                   <li className="list-none px-2 py-1.5 text-xs text-muted-foreground">
                     {thread.activity.backgroundAgents} background{" "}
                     {thread.activity.backgroundAgents === 1 ? "agent" : "agents"} running
@@ -1523,5 +1619,304 @@ function ThreadDetailsCardBody({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * 1-to-1 T3 Code Branch Search Popover (`Search refs...`) with `current`, `worktree`,
+ * `remote`, or no label badges and keyboard navigation.
+ */
+function BranchSearchPopover({
+  branchName,
+  isWorktree,
+  ahead,
+  behind,
+  canSearchRefs,
+  onListRefs,
+  onSelectRef,
+  onCopyBranch,
+  onRefreshGit,
+  onOpenIssueDialog,
+}: {
+  branchName: string;
+  isWorktree: boolean;
+  ahead: number;
+  behind: number;
+  canSearchRefs: boolean;
+  onListRefs: () => Promise<GitRefItem[]>;
+  onSelectRef: (ref: GitRefItem) => Promise<boolean>;
+  onCopyBranch: () => void;
+  onRefreshGit: () => void;
+  onOpenIssueDialog: () => void;
+}) {
+  const portalScopeProps = usePortalScopeProps();
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [refs, setRefs] = useState<GitRefItem[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [highlightIdx, setHighlightIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setHighlightIdx(0);
+      return;
+    }
+    const rafId = requestAnimationFrame(() => inputRef.current?.focus());
+    if (canSearchRefs) {
+      setLoading(true);
+      void onListRefs()
+        .then((list) => setRefs(list))
+        .finally(() => setLoading(false));
+    }
+    return () => cancelAnimationFrame(rafId);
+  }, [open, canSearchRefs, onListRefs]);
+
+  const filteredRefs = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return refs;
+    return refs.filter((r) => r.name.toLowerCase().includes(q));
+  }, [refs, query]);
+
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [query, filteredRefs.length]);
+
+  const activateRef = async (ref: GitRefItem | undefined) => {
+    if (!ref || switching) return;
+    setSwitching(true);
+    try {
+      const ok = await onSelectRef(ref);
+      if (ok) setOpen(false);
+    } finally {
+      setSwitching(false);
+    }
+  };
+
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setHighlightIdx((i) => (filteredRefs.length > 0 ? (i + 1) % filteredRefs.length : 0));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setHighlightIdx((i) =>
+        filteredRefs.length > 0 ? (i - 1 + filteredRefs.length) % filteredRefs.length : 0,
+      );
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      void activateRef(filteredRefs[highlightIdx]);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setOpen(false);
+    }
+  };
+
+  return (
+    <PopoverPrimitive.Root open={open} onOpenChange={setOpen}>
+      <PopoverPrimitive.Trigger asChild>
+        <button type="button" className={ROW_BASE}>
+          {isWorktree ? (
+            <FolderGit2Icon className={ROW_ICON} />
+          ) : (
+            <GitBranchIcon className={ROW_ICON} />
+          )}
+          <span className="min-w-0 flex-1 truncate">{branchName}</span>
+          {ahead > 0 || behind > 0 ? (
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+              {ahead > 0 ? `↑${ahead}` : ""}
+              {ahead > 0 && behind > 0 ? " " : ""}
+              {behind > 0 ? `↓${behind}` : ""}
+            </span>
+          ) : null}
+          <ChevronDownIcon className="size-4 shrink-0 text-muted-foreground" />
+        </button>
+      </PopoverPrimitive.Trigger>
+      <PopoverPrimitive.Portal>
+        <PopoverPrimitive.Content
+          {...portalScopeProps}
+          side="bottom"
+          align="end"
+          sideOffset={6}
+          collisionPadding={12}
+          className="z-50 w-72 overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-xl outline-none"
+        >
+          {canSearchRefs ? (
+            <>
+              <div className="border-b border-border/70 p-2">
+                <div className="relative">
+                  <SearchIcon className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                  <input
+                    ref={inputRef}
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={handleKeyDown}
+                    placeholder="Search refs..."
+                    aria-label="Search git refs"
+                    className="h-8 w-full rounded-lg border border-input bg-background pl-8 pr-2.5 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring"
+                  />
+                </div>
+              </div>
+              <div className="max-h-56 overflow-y-auto p-1">
+                {loading && refs.length === 0 ? (
+                  <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+                    Loading refs…
+                  </p>
+                ) : filteredRefs.length === 0 ? (
+                  <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+                    No refs found.
+                  </p>
+                ) : (
+                  filteredRefs.map((ref, idx) => {
+                    const badge = ref.isCurrent
+                      ? "current"
+                      : ref.isWorktree
+                        ? "worktree"
+                        : ref.isRemote
+                          ? "remote"
+                          : null;
+                    const highlighted = idx === highlightIdx;
+                    return (
+                      <button
+                        key={ref.name}
+                        type="button"
+                        disabled={switching}
+                        onMouseEnter={() => setHighlightIdx(idx)}
+                        onClick={() => void activateRef(ref)}
+                        title={
+                          ref.isWorktree && ref.worktreePath
+                            ? `${ref.name} (worktree: ${ref.worktreePath})`
+                            : ref.name
+                        }
+                        className={cn(
+                          "flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left text-xs transition-colors outline-none",
+                          highlighted
+                            ? "bg-accent text-accent-foreground"
+                            : "text-popover-foreground hover:bg-accent hover:text-accent-foreground",
+                        )}
+                      >
+                        <span className="min-w-0 flex-1 truncate font-medium">{ref.name}</span>
+                        {badge ? (
+                          <span className="shrink-0 text-[11px] font-normal text-muted-foreground/70">
+                            {badge}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          ) : null}
+
+          <div className="flex items-center gap-1 border-t border-border/70 p-1">
+            <button
+              type="button"
+              onClick={() => {
+                onCopyBranch();
+                setOpen(false);
+              }}
+              className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <CopyIcon className="size-3" />
+              <span>Copy</span>
+            </button>
+            {canSearchRefs ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onRefreshGit();
+                  setOpen(false);
+                }}
+                className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <RefreshCwIcon className="size-3" />
+                <span>Refresh</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onOpenIssueDialog();
+              }}
+              className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            >
+              <PlusIcon className="size-3" />
+              <span>Issue</span>
+            </button>
+          </div>
+        </PopoverPrimitive.Content>
+      </PopoverPrimitive.Portal>
+    </PopoverPrimitive.Root>
+  );
+}
+
+function ChildAgentSummaryRow({
+  child,
+  onSelect,
+}: {
+  child: ChildAgentSummary;
+  onSelect: (split: boolean) => void;
+}) {
+  const working = isChildAgentWorking(child);
+  const needsInput = child.hasPendingInteraction;
+  const failed = child.runtimeStatus === "error" || child.status === "failed";
+  const done = child.isUnread && !working && !failed;
+
+  return (
+    <li className="list-none">
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelect(e.metaKey || e.ctrlKey);
+        }}
+        className={cn(
+          "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
+          ROW_HOVER,
+        )}
+      >
+        <span className="shrink-0">
+          {needsInput ? (
+            <MessageCircleQuestionIcon className="size-3.5 text-indigo-600 dark:text-indigo-300" />
+          ) : failed ? (
+            <CircleAlertIcon className="size-3.5 text-destructive" />
+          ) : working ? (
+            <CircleDashedIcon className="size-3.5 animate-spin text-sky-600 dark:text-sky-400" />
+          ) : done ? (
+            <CircleCheckIcon className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+          ) : (
+            <BotIcon className="size-3.5 text-muted-foreground" />
+          )}
+        </span>
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground/90">
+          {child.title}
+        </span>
+        <span
+          className={cn(
+            "shrink-0 text-[11px]",
+            failed
+              ? "text-destructive"
+              : working
+                ? "text-sky-500 dark:text-sky-400"
+                : needsInput
+                  ? "text-amber-500 dark:text-amber-400"
+                  : "text-muted-foreground/75",
+          )}
+        >
+          {needsInput
+            ? "Input"
+            : failed
+              ? "Failed"
+              : working
+                ? "Working"
+                : child.isArchived
+                  ? "Archived"
+                  : "Done"}
+        </span>
+      </button>
+    </li>
   );
 }

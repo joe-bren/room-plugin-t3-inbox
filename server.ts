@@ -13,8 +13,12 @@ import { z } from "zod";
 import {
   classifyHostMachine,
   parseGitDetailsOutput,
+  parseGitForEachRef,
+  parseGitWorktreePorcelain,
   PROJECT_ICON_COLOR_VALUES,
   T3_INBOX_CHANNEL,
+  type ChildAgentSummary,
+  type GitRefItem,
   type HostSummary,
   type ProjectFaviconInfo,
   type ProjectIconConfig,
@@ -164,6 +168,28 @@ const threadGitDetailsSchema = z.object({
 });
 
 const openInAppTargetSchema = z.enum(["vscode", "cursor", "finder", "terminal"]);
+
+const gitRefItemSchema = z.object({
+  name: z.string(),
+  isCurrent: z.boolean(),
+  isRemote: z.boolean(),
+  isWorktree: z.boolean(),
+  worktreePath: z.string().nullable(),
+});
+
+const childAgentSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.string(),
+  runtimeStatus: z.string(),
+  hasPendingInteraction: z.boolean(),
+  isUnread: z.boolean(),
+  isArchived: z.boolean(),
+  isHidden: z.boolean(),
+  providerId: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
 
 const threadIdInput = z.object({ threadId: z.string().trim().min(1) }).strict();
 
@@ -384,6 +410,31 @@ export const t3InboxRpcContract = defineRpcContract({
       })
       .strict(),
     output: z.object({ ok: z.boolean() }),
+  },
+  listThreadChildren: {
+    input: threadIdInput,
+    output: z.object({
+      children: z.array(childAgentSummarySchema),
+    }),
+  },
+  listGitRefs: {
+    input: threadIdInput,
+    output: z.object({
+      refs: z.array(gitRefItemSchema),
+    }),
+  },
+  checkoutGitRef: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        name: z.string().trim().min(1).max(300),
+        isRemote: z.boolean().optional(),
+      })
+      .strict(),
+    output: z.object({
+      ok: z.boolean(),
+      branch: z.string(),
+    }),
   },
 });
 
@@ -1963,6 +2014,172 @@ export default async function plugin(room: RoomPluginApi) {
       db.prepare(`DELETE FROM project_scripts WHERE id = ? AND project_id = ?`).run(id, projectId);
       publish("project-script");
       return { ok: true };
+    },
+
+    async listThreadChildren({ threadId }) {
+      try {
+        const [openKids, archivedKids] = await Promise.all([
+          room.sdk.threads
+            .list({
+              parentThreadId: threadId,
+              includeHidden: true,
+              archived: false,
+              limit: 100,
+            })
+            .catch(() => []),
+          room.sdk.threads
+            .list({
+              parentThreadId: threadId,
+              includeHidden: true,
+              archived: true,
+              limit: 100,
+            })
+            .catch(() => []),
+        ]);
+
+        const byId = new Map<string, ChildAgentSummary>();
+        for (const t of [...openKids, ...archivedKids]) {
+          if (!t || t.deletedAt !== null) continue;
+          const runtimeStatus =
+            t.runtime && typeof t.runtime === "object" && "displayStatus" in t.runtime
+              ? String((t.runtime as { displayStatus?: unknown }).displayStatus ?? t.status)
+              : t.status;
+          const title = (t.title ?? t.titleFallback ?? t.id).trim() || t.id;
+          const isUnread =
+            t.lastReadAt === null ? t.latestAttentionAt > t.createdAt : t.latestAttentionAt > t.lastReadAt;
+          byId.set(t.id, {
+            id: t.id,
+            title,
+            status: t.status,
+            runtimeStatus,
+            hasPendingInteraction: Boolean(t.hasPendingInteraction),
+            isUnread,
+            isArchived: t.archivedAt !== null,
+            isHidden: t.visibility === "hidden",
+            providerId: t.providerId,
+            createdAt: t.createdAt,
+            updatedAt: t.updatedAt,
+          });
+        }
+        const children = Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+        return { children };
+      } catch {
+        return { children: [] };
+      }
+    },
+
+    async listGitRefs({ threadId }) {
+      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+      if (!workspace) return { refs: [] };
+      try {
+        const { stdout: topLevel } = await execFileAsync(
+          "git",
+          ["rev-parse", "--show-toplevel"],
+          { cwd: workspace.canonicalDir, timeout: 5_000 },
+        );
+        const repoRoot = realpathSync(resolve(topLevel.trim()));
+
+        const [worktreeRes, refsRes] = await Promise.all([
+          execFileAsync("git", ["worktree", "list", "--porcelain"], {
+            cwd: repoRoot,
+            timeout: 5_000,
+            maxBuffer: 2 * 1024 * 1024,
+          }).catch(() => ({ stdout: "" })),
+          execFileAsync(
+            "git",
+            [
+              "for-each-ref",
+              "--sort=-committerdate",
+              "--format=%(HEAD)\t%(refname)\t%(refname:short)",
+              "refs/heads",
+              "refs/remotes",
+            ],
+            { cwd: repoRoot, timeout: 6_000, maxBuffer: 4 * 1024 * 1024 },
+          ),
+        ]);
+
+        const rawWt = parseGitWorktreePorcelain(worktreeRes.stdout);
+        const canonicalWt = new Map<string, string>();
+        for (const [branch, wtPath] of rawWt.entries()) {
+          try {
+            canonicalWt.set(branch, realpathSync(resolve(wtPath)));
+          } catch {
+            canonicalWt.set(branch, resolve(wtPath));
+          }
+        }
+
+        const refs: GitRefItem[] = parseGitForEachRef({
+          forEachRefOutput: refsRes.stdout,
+          worktreeByBranch: canonicalWt,
+          currentRepoRoot: repoRoot,
+        });
+        return { refs };
+      } catch {
+        return { refs: [] };
+      }
+    },
+
+    async checkoutGitRef({ threadId, name, isRemote }) {
+      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+      if (!workspace) {
+        throw new Error("Thread does not have an accessible local git workspace.");
+      }
+      const cleanName = name.trim();
+      if (
+        !cleanName ||
+        cleanName.startsWith("-") ||
+        /[\s\0~^:?*[\\]/.test(cleanName) ||
+        cleanName.includes("..")
+      ) {
+        throw new Error(`Invalid git ref name: ${cleanName}`);
+      }
+
+      const { stdout: topLevel } = await execFileAsync(
+        "git",
+        ["rev-parse", "--show-toplevel"],
+        { cwd: workspace.canonicalDir, timeout: 5_000 },
+      );
+      const repoRoot = realpathSync(resolve(topLevel.trim()));
+
+      try {
+        if (isRemote) {
+          // Strip remote prefix (e.g. origin/feat -> feat) and checkout tracking branch if needed.
+          const slashIdx = cleanName.indexOf("/");
+          const localCandidate = slashIdx > 0 ? cleanName.slice(slashIdx + 1) : cleanName;
+          try {
+            await execFileAsync("git", ["checkout", localCandidate], {
+              cwd: repoRoot,
+              timeout: 15_000,
+            });
+          } catch {
+            await execFileAsync("git", ["checkout", "--track", cleanName], {
+              cwd: repoRoot,
+              timeout: 15_000,
+            });
+          }
+        } else {
+          await execFileAsync("git", ["checkout", cleanName], {
+            cwd: repoRoot,
+            timeout: 15_000,
+          });
+        }
+      } catch (err) {
+        const detail =
+          err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string" && err.stderr.trim()
+            ? err.stderr.trim().split(/\r?\n/)[0]
+            : err instanceof Error
+              ? err.message
+              : "Could not switch branch";
+        throw new Error(detail);
+      }
+
+      bumpGitGeneration(workspace.canonicalDir);
+      const { stdout: branchOut } = await execFileAsync(
+        "git",
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        { cwd: repoRoot, timeout: 5_000 },
+      );
+      return { ok: true, branch: branchOut.trim() || cleanName };
     },
   });
 

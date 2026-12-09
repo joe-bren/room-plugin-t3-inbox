@@ -646,6 +646,11 @@ export default async function plugin(room: RoomPluginApi) {
       label: "Show floating T3 Thread Details card in wide chat panes",
       default: true,
     },
+    showMacSwitcher: {
+      type: "boolean",
+      label: "Show Switch Mac dropdown above New thread in sidebar",
+      default: true,
+    },
   });
 
   const publish = (reason: string, threadId?: string) => {

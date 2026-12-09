@@ -254,12 +254,28 @@ test("allowProjectOverwrite: false protects Draft B saved project during navigat
 });
 
 import {
+  dedupeDesktopComputers,
   matchDollarSkillTrigger,
   parseGitDetailsOutput,
   parseGitForEachRef,
   parseGitWorktreePorcelain,
   rankAndFilterSkills,
 } from "./shared.ts";
+
+test("dedupeDesktopComputers preserves online/self Macs and drops duplicate offline entries", () => {
+  const deduped = dedupeDesktopComputers([
+    { handle: "mac1", name: "Joe's MacBook Pro", self: true, online: true },
+    { handle: "mac1-old", name: "Joe's MacBook Pro", self: false, online: false },
+    { handle: "mac2", name: "Joe-Mama", self: false, online: true },
+    { handle: "mac2-old", name: "Joe-Mama", self: false, online: false },
+    { handle: "mac3-a", name: "Office Mini", self: false, online: false },
+    { handle: "mac3-b", name: "Office Mini", self: false, online: false },
+  ]);
+  assert.deepEqual(
+    deduped.map((c) => c.handle),
+    ["mac1", "mac2", "mac3-a"],
+  );
+});
 
 test("parseGitWorktreePorcelain and parseGitForEachRef classify current, worktree, remote, and plain local refs", () => {
   const worktreeOut = [

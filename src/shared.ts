@@ -114,6 +114,31 @@ export interface ThreadGitDetails {
 
 export type OpenInAppTarget = "vscode" | "cursor" | "finder" | "terminal";
 
+export interface DesktopComputerEntry {
+  handle: string;
+  name: string;
+  self: boolean;
+  online: boolean;
+}
+
+/**
+ * Deduplicate Cloudroom desktop computers the exact same way Cloudroom's built-in Switch Mac does:
+ * keep all `self` and `online` entries, and drop offline entries whose name duplicates an online/self
+ * or previously seen offline entry.
+ */
+export function dedupeDesktopComputers(
+  list: readonly DesktopComputerEntry[],
+): DesktopComputerEntry[] {
+  const activeNames = new Set(list.filter((c) => c.self || c.online).map((c) => c.name));
+  const seen = new Set(activeNames);
+  return list.filter((c) => {
+    if (c.self || c.online) return true;
+    if (seen.has(c.name)) return false;
+    seen.add(c.name);
+    return true;
+  });
+}
+
 export interface GitRefItem {
   name: string;
   isCurrent: boolean;

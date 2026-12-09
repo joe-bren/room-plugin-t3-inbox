@@ -27,6 +27,7 @@ import {
   threadDisplayTitle,
 } from "./inbox-model";
 import { IssueDialog } from "./IssueDialog";
+import { SidebarMacSwitcher } from "./MacSwitcher";
 import { ProjectIconPickerDialog, ProjectMark } from "./project-icon";
 import { CustomSnoozeDialog } from "./SnoozeControls";
 import { SidebarDraftBlock, SlimRow, ThreadCard } from "./ThreadRow";
@@ -72,6 +73,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     typeof settingsValues?.autoSettleHours === "number" ? settingsValues.autoSettleHours : 72;
   const autoSettleOnPrMerge = settingsValues?.autoSettleOnPrMerge !== false;
   const replaceDefaultNewThread = settingsValues?.replaceDefaultNewThread !== false;
+  const showMacSwitcher = settingsValues?.showMacSwitcher !== false;
 
   const [scope, setScope] = useState<string>(ALL_PROJECTS);
   const [workingExpanded, setWorkingExpanded] = useState(true);
@@ -377,6 +379,9 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
+      {/* Top-left Switch Mac dropdown (portaled right above Cloudroom's "New thread" button) */}
+      <SidebarMacSwitcher enabled={showMacSwitcher} />
+
       {/* STICKY TOP: All Projects scope selector + T3 New Blank Thread + T3 Add Project (+) */}
       <div className="sticky top-0 z-10 flex shrink-0 items-center gap-1 bg-sidebar px-2 pb-1.5 pt-0.5">
         <ProjectScopeSelect

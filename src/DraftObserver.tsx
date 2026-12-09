@@ -1,46 +1,35 @@
 import { useEffect, useRef } from "react";
 import { useComposer } from "@cloudroom-dev/plugin-sdk/app";
 import {
+  extractDraftIdFromComposerKey,
   flushDraftStorageNow,
+  readLiveHandleState,
   registerNativeRootComposerHandle,
   registerThreadComposerHandle,
   syncComposeDraft,
+  unregisterNativeRootComposerHandle,
   upsertThreadDraftPreview,
-  useDraftStore,
+  useActiveDraftId,
   type CompatComposerHandle,
 } from "./draft-store";
 
-/**
- * Extract our `draft_<id>` from an embedded `experimental_NewThreadComposer` composer key
- * (e.g. `room.promptbox.contents-plugin-draft-t3-inbox%3Adraft_abc123-3`).
- */
-function extractDraftIdFromComposerKey(key: string | null | undefined): string | null {
-  if (!key) return null;
-  try {
-    const decoded = decodeURIComponent(key);
-    const match = decoded.match(/t3-inbox:(draft_[a-zA-Z0-9_-]+)/);
-    return match?.[1] ?? null;
-  } catch {
-    const match = key.match(/t3-inbox[:%3A]+(draft_[a-zA-Z0-9_-]+)/i);
-    return match?.[1] ?? null;
-  }
-}
+const NATIVE_ROOT_DRAFT_KEY = "room.promptbox.contents-draft-3";
 
 /**
  * Invisible composer observer mounted on ["new-thread", "thread"].
  *
  * - Inside our T3 New Thread compose page (`draftKey = "t3-inbox:<draftId>"`):
- *   tracks text, attachments, and selected project into that exact draft card without
- *   ever deleting an existing draft on transient empty mount/project-switch frames.
- * - Inside Cloudroom's native `/` compose screen:
- *   captures the root handle so migrating `/` into a T3 yellow draft card clears `/` cleanly.
+ *   tracks text, attachments, and selected project into that exact draft record.
+ * - Inside Cloudroom's native `/` compose screen (`room.promptbox.contents-draft-3`):
+ *   captures the root handle (released on unmount) so migrating `/` clears it cleanly
+ *   without touching other plugins' composers.
  * - Inside any existing thread:
- *   retains the off-screen-writable composer handle and tracks unsent draft presence so
- *   both the T3 yellow Notepad indicator and hover `×` discard work on v195 and 0.6.58+.
+ *   stores per-thread handles in a Map keyed by `threadId` so switching Thread A -> Thread B
+ *   flushes Thread A using Thread A's own handle (zero cross-thread contamination).
  */
 export function DraftObserverBanner() {
   const composer = useComposer() as CompatComposerHandle;
-  const { activeDraftId } = useDraftStore();
+  const activeDraftId = useActiveDraftId();
 
   const scopeKind = composer.scope.kind;
   const projectId = composer.scope.kind === "new-thread" ? composer.scope.projectId : null;
@@ -52,11 +41,15 @@ export function DraftObserverBanner() {
 
   const keyDraftId = extractDraftIdFromComposerKey(composerKey);
   const composeDraftId =
-    scopeKind === "new-thread" ? keyDraftId ?? activeDraftId : null;
+    scopeKind === "new-thread" ? (keyDraftId ?? (composerKey ? null : activeDraftId)) : null;
 
-  // Track whether we've observed non-empty content for the current composeDraftId in this mount.
-  // Only then can transitioning to empty delete the draft card (guards against frame-0 empty wipes!).
   const sawNonEmptyForDraftRef = useRef<string | null>(null);
+  const initialMountProjectRef = useRef<{ draftId: string; projectId: string | null } | null>(null);
+  const handleByThreadRef = useRef<Map<string, CompatComposerHandle>>(new Map());
+
+  if (scopeKind === "thread" && threadId) {
+    handleByThreadRef.current.set(threadId, composer);
+  }
 
   useEffect(() => {
     if (typeof composer.onSubmitted !== "function") return undefined;
@@ -72,11 +65,39 @@ export function DraftObserverBanner() {
     });
   }, [composer, scopeKind, threadId]);
 
+  // Register & cleanly release Cloudroom's native `/` root composer handle only.
   useEffect(() => {
+    if (scopeKind !== "new-thread" || composeDraftId !== null) return undefined;
+    if (composerKey && composerKey !== NATIVE_ROOT_DRAFT_KEY) return undefined;
+    registerNativeRootComposerHandle(composer);
     return () => {
+      unregisterNativeRootComposerHandle(composer);
+    };
+  }, [composer, scopeKind, composeDraftId, composerKey]);
+
+  // Flush the exact leaving thread's own handle on unmount / thread switch.
+  useEffect(() => {
+    if (scopeKind !== "thread" || !threadId) {
+      return () => {
+        flushDraftStorageNow();
+      };
+    }
+    const mountedThreadId = threadId;
+    return () => {
+      const ownedHandle = handleByThreadRef.current.get(mountedThreadId);
+      handleByThreadRef.current.delete(mountedThreadId);
+      if (ownedHandle) {
+        const live = readLiveHandleState(ownedHandle);
+        upsertThreadDraftPreview({
+          threadId: mountedThreadId,
+          text: live.text,
+          attachmentCount: live.attachmentCount,
+          handle: ownedHandle,
+        });
+      }
       flushDraftStorageNow();
     };
-  }, []);
+  }, [scopeKind, threadId]);
 
   useEffect(() => {
     if (scopeKind === "new-thread") {
@@ -85,24 +106,31 @@ export function DraftObserverBanner() {
         if (hasContent) {
           sawNonEmptyForDraftRef.current = composeDraftId;
         }
+        const prevMount = initialMountProjectRef.current;
+        let allowProjectOverwrite = false;
+        if (!prevMount || prevMount.draftId !== composeDraftId) {
+          initialMountProjectRef.current = { draftId: composeDraftId, projectId };
+        } else if (prevMount.projectId !== projectId) {
+          allowProjectOverwrite = true;
+          initialMountProjectRef.current = { draftId: composeDraftId, projectId };
+        }
         syncComposeDraft({
           draftId: composeDraftId,
           projectId,
           text,
           attachmentCount,
           allowEmptyDelete: sawNonEmptyForDraftRef.current === composeDraftId,
+          allowProjectOverwrite,
           handle: composer,
         });
-      } else {
-        registerNativeRootComposerHandle(composer);
       }
       return;
     }
 
     if (scopeKind === "thread" && threadId) {
       registerThreadComposerHandle(threadId, composer);
-      if (isSubmitting) {
-        // Don't delete on failed submit; wait for empty text or onSubmitted.
+      const isEmpty = text.trim().length === 0 && attachmentCount === 0;
+      if (isSubmitting && !isEmpty) {
         return;
       }
       upsertThreadDraftPreview({

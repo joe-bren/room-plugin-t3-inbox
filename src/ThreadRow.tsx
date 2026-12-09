@@ -357,6 +357,34 @@ export function SidebarDraftBlock({
 }) {
   const navigate = useRoomNavigate();
   const portalScopeProps = usePortalScopeProps();
+
+  // Exact T3 Code frozen arrival preview: when reopening an already-listed draft, freeze its
+  // sidebar preview until leaving it so typing or temporarily clearing never flickers the row.
+  const [frozenActive, setFrozenActive] = useState<{
+    draftId: string;
+    text: string;
+    attachmentCount: number;
+    projectId: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!activeDraftId) {
+      setFrozenActive(null);
+      return;
+    }
+    setFrozenActive((prev) => {
+      if (prev && prev.draftId === activeDraftId) return prev;
+      const match = drafts.find((d) => d.id === activeDraftId);
+      if (!match) return null;
+      return {
+        draftId: match.id,
+        text: match.text,
+        attachmentCount: match.attachmentCount,
+        projectId: match.projectId,
+      };
+    });
+  }, [activeDraftId, drafts]);
+
   if (drafts.length === 0) return null;
 
   const openDraft = (draft: SavedNewThreadDraft) => {
@@ -379,10 +407,20 @@ export function SidebarDraftBlock({
     <section aria-label="Unsent drafts" className="mb-1">
       <ul className="flex flex-col">
         {drafts.map((draft) => {
-          const project = draft.projectId ? projectsById.get(draft.projectId) ?? null : null;
-          const projectLabel = project && !project.isPersonal ? project.name : "No project";
-          const preview = formatDraftPreview(draft.text, draft.attachmentCount);
           const isEditing = draft.id === activeDraftId;
+          const displayProjectId =
+            isEditing && frozenActive?.draftId === draft.id
+              ? frozenActive.projectId
+              : draft.projectId;
+          const displayText =
+            isEditing && frozenActive?.draftId === draft.id ? frozenActive.text : draft.text;
+          const displayAttachments =
+            isEditing && frozenActive?.draftId === draft.id
+              ? frozenActive.attachmentCount
+              : draft.attachmentCount;
+          const project = displayProjectId ? projectsById.get(displayProjectId) ?? null : null;
+          const projectLabel = project && !project.isPersonal ? project.name : "No project";
+          const preview = formatDraftPreview(displayText, displayAttachments);
           return (
             <ContextMenu.Root key={draft.id}>
               <ContextMenu.Trigger asChild>
@@ -411,8 +449,8 @@ export function SidebarDraftBlock({
                       {project && !project.isPersonal ? (
                         <ProjectMark
                           projectName={project.name}
-                          iconConfig={draft.projectId ? projectIconsById.get(draft.projectId) ?? null : null}
-                          faviconDataUrl={draft.projectId ? faviconsByProjectId.get(draft.projectId) ?? null : null}
+                          iconConfig={displayProjectId ? projectIconsById.get(displayProjectId) ?? null : null}
+                          faviconDataUrl={displayProjectId ? faviconsByProjectId.get(displayProjectId) ?? null : null}
                           className="size-4"
                         />
                       ) : null}
@@ -1179,14 +1217,14 @@ export const SlimRow = memo(function SlimRow({
 }) {
   const navigate = useRoomNavigate();
   const sdk = useSdk();
-  const { splitProps } = useSidebarThreadSplit(thread.id);
+  const { splitProps, layout } = useSidebarThreadSplit(thread.id);
   const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
   const hasPluginThreadDraft = useHasThreadDraft(thread.id);
   const jumpShortcut = useSidebarThreadShortcut(thread.id);
   const [isRenaming, setIsRenaming] = useState(false);
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
 
-  const hasDraft = !isActive && (hasUnsubmittedDraft || hasPluginThreadDraft);
+  const hasDraft = !isActive && layout === null && (hasUnsubmittedDraft || hasPluginThreadDraft);
   const wakeUntil = record?.snoozedUntil ?? null;
   const settledAt = record?.settledAt ?? Math.max(thread.createdAt, thread.latestAttentionAt);
 

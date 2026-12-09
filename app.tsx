@@ -2,9 +2,10 @@
 import { definePluginApp } from "@cloudroom-dev/plugin-sdk/app";
 import { DollarSkillPopup } from "./src/DollarSkillPopup";
 import { DraftObserverBanner } from "./src/DraftObserver";
-import { ChildThreadsChip, ParentThreadChip } from "./src/HeaderChips";
+import { ParentThreadChip } from "./src/HeaderChips";
 import { ProjectIconsSettingsSection } from "./src/SettingsSection";
 import { T3ComposePage } from "./src/T3ComposePage";
+import { ThreadDetailsFloat } from "./src/ThreadDetailsFloat";
 import {
   T3InboxSidebar,
   triggerOpenAddProjectDialog,
@@ -65,7 +66,7 @@ export default definePluginApp((app) => {
     },
   });
 
-  // Parent & subagent/child thread navigation chips in the thread header.
+  // Parent navigation chip & T3 floating Thread Details card in the thread header.
   app.slots.experimental_threadHeaderAction({
     id: "parent-thread",
     title: "Parent thread",
@@ -73,9 +74,9 @@ export default definePluginApp((app) => {
   });
 
   app.slots.experimental_threadHeaderAction({
-    id: "child-threads",
-    title: "Subagents & child threads",
-    component: ChildThreadsChip,
+    id: "thread-details",
+    title: "Thread details",
+    component: ThreadDetailsFloat,
   });
 
   // Project icons customization section in Settings → Plugins → T3 Inbox.

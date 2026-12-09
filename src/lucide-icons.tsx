@@ -683,6 +683,106 @@ export function LinuxIcon(props: LucideIconProps) {
   );
 }
 
+export function GitCommitHorizontalIcon(props: LucideIconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="3" />
+      <line x1="3" x2="9" y1="12" y2="12" />
+      <line x1="15" x2="21" y1="12" y2="12" />
+    </Svg>
+  );
+}
+
+export function FileDiffIcon(props: LucideIconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+      <path d="M9 10h6" />
+      <path d="M12 7v6" />
+      <path d="M9 17h6" />
+    </Svg>
+  );
+}
+
+export function PlayIcon(props: LucideIconProps) {
+  return (
+    <Svg {...props}>
+      <polygon points="6 3 20 12 6 21 6 3" />
+    </Svg>
+  );
+}
+
+export function PanelRightIcon(props: LucideIconProps) {
+  return (
+    <Svg {...props}>
+      <rect width="18" height="18" x="3" y="3" rx="2" />
+      <path d="M15 3v18" />
+    </Svg>
+  );
+}
+
+export function SlidersHorizontalIcon(props: LucideIconProps) {
+  return (
+    <Svg {...props}>
+      <line x1="21" x2="14" y1="4" y2="4" />
+      <line x1="10" x2="3" y1="4" y2="4" />
+      <line x1="21" x2="12" y1="12" y2="12" />
+      <line x1="8" x2="3" y1="12" y2="12" />
+      <line x1="21" x2="16" y1="20" y2="20" />
+      <line x1="12" x2="3" y1="20" y2="20" />
+      <line x1="14" x2="14" y1="2" y2="6" />
+      <line x1="8" x2="8" y1="10" y2="14" />
+      <line x1="16" x2="16" y1="18" y2="22" />
+    </Svg>
+  );
+}
+
+export function MessageSquareIcon(props: LucideIconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+    </Svg>
+  );
+}
+
+/** Crisp VS Code ribbon brand mark (matches T3 Code Open in VS Code button). */
+export function VsCodeLogoIcon(props: LucideIconProps) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      {...props}
+    >
+      <path
+        d="M17.55 2.15 9.2 10.02 4.35 6.35 2.4 7.35v9.3l1.95 1 4.85-3.67 8.35 7.87 4.05-1.95V4.1l-4.05-1.95Z"
+        fill="#0065A9"
+      />
+      <path
+        d="M17.55 2.15 9.2 10.02 4.35 6.35 2.4 7.35l5.1 4.65-5.1 4.65 1.95 1 13.2-10.1v14.3l4.05-1.95V4.1l-4.05-1.95Z"
+        fill="#007ACC"
+      />
+      <path
+        d="M17.55 2.15v19.7l4.05-1.95V4.1l-4.05-1.95ZM17.55 7.55 11.4 12l6.15 4.45V7.55Z"
+        fill="#1F9CF0"
+      />
+    </svg>
+  );
+}
+
+/** Crisp monochrome Cursor cube mark for the Open-In dropdown. */
+export function CursorLogoIcon(props: LucideIconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" />
+      <path d="M12 22V12" />
+      <path d="m21 7-9 5-9-5" />
+    </Svg>
+  );
+}
+
 export const PROJECT_LUCIDE_ICONS = [
   { id: "folder-code", label: "Code Folder", Icon: FolderCodeIcon },
   { id: "code-2", label: "Code", Icon: Code2Icon },

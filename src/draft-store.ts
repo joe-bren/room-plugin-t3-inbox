@@ -1,14 +1,16 @@
 // Unified multi-draft store for T3 Inbox + T3 New Thread Compose page.
 //
-// Ground-truth design for Cloudroom v195+ and SDK 0.6.58+:
+// Ground-truth design verified against Cloudroom v195+ and T3 Code:
 // - Each T3 Compose draft owns an isolated native Cloudroom `draftKey` (`t3-inbox:<draftId>`),
 //   stored by Cloudroom at `room.promptbox.contents-plugin-draft-${encodeURIComponent("t3-inbox:" + id)}-3`.
-// - On startup and on route leave, we reconcile directly against Cloudroom's localStorage
-//   keys so drafts NEVER vanish on fast navigation, project switches, or page reloads.
-// - Migrating a native `/` draft copies its exact raw JSON (text + mentions + attachments)
-//   into a new isolated plugin draft key and clears `room.promptbox.contents-draft-3` synchronously.
-// - Per-thread `useHasThreadDraft(threadId)` returns a primitive boolean so typing in any
-//   composer causes ZERO re-renders in unrelated sidebar thread rows.
+// - Live composer handles are authoritative (prevents stale 250ms-debounced localStorage from
+//   resurrecting cleared drafts).
+// - Persisted tombstones prevent discarded/submitted drafts from resurrecting across reload
+//   within Cloudroom's 250ms debounce window.
+// - Brand-new drafts stay `listed: false` while open (even across Cmd+R reload on that URL),
+//   become `listed: true` on leave, sort stably by `createdAt` desc, and freeze preview while open.
+// - Per-thread `useHasThreadDraft(threadId)` returns a primitive boolean so typing causes ZERO
+//   re-renders in unrelated sidebar rows.
 import { useSyncExternalStore } from "react";
 import type { PluginComposerApi } from "@cloudroom-dev/plugin-sdk/app";
 
@@ -43,6 +45,8 @@ export interface DraftStoreState {
 }
 
 const STORAGE_KEY = "room-plugin-t3-inbox:drafts:v3";
+const TOMBSTONE_STORAGE_KEY = "room-plugin-t3-inbox:draft-tombstones:v1";
+const MAX_PERSISTED_TOMBSTONES = 40;
 const CLOUDROOM_PROMPT_PREFIX = "room.promptbox.contents";
 const CLOUDROOM_PROMPT_VERSION = "3";
 const NATIVE_ROOT_DRAFT_KEY = `${CLOUDROOM_PROMPT_PREFIX}-draft-${CLOUDROOM_PROMPT_VERSION}`;
@@ -51,13 +55,80 @@ const PERSIST_DEBOUNCE_MS = 250;
 type Listener = () => void;
 const listeners = new Set<Listener>();
 
-const tombstonedDraftIds = new Set<string>();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Retained composer handles (off-screen writes still persist in Cloudroom).
 let rootNewThreadHandle: CompatComposerHandle | null = null;
 const composeDraftHandles = new Map<string, CompatComposerHandle>();
 const threadHandles = new Map<string, CompatComposerHandle>();
+
+function loadTombstones(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(TOMBSTONE_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((v): v is string => typeof v === "string").slice(-MAX_PERSISTED_TOMBSTONES));
+    }
+  } catch {
+    // ignore
+  }
+  return new Set();
+}
+
+const tombstonedDraftIds = loadTombstones();
+
+function persistTombstones() {
+  if (typeof window === "undefined") return;
+  try {
+    const trimmed = Array.from(tombstonedDraftIds).slice(-MAX_PERSISTED_TOMBSTONES);
+    window.localStorage.setItem(TOMBSTONE_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // ignore
+  }
+}
+
+export function isDraftTombstoned(draftId: string | null | undefined): boolean {
+  if (!draftId) return false;
+  return tombstonedDraftIds.has(draftId);
+}
+
+function addTombstone(draftId: string) {
+  tombstonedDraftIds.add(draftId);
+  if (tombstonedDraftIds.size > MAX_PERSISTED_TOMBSTONES) {
+    const first = tombstonedDraftIds.values().next().value;
+    if (first) tombstonedDraftIds.delete(first);
+  }
+  persistTombstones();
+}
+
+export function extractDraftIdFromComposerKey(key: string | null | undefined): string | null {
+  if (!key) return null;
+  const pluginPrefix = `${CLOUDROOM_PROMPT_PREFIX}-plugin-draft-`;
+  const suffix = `-${CLOUDROOM_PROMPT_VERSION}`;
+
+  if (key.startsWith(pluginPrefix) && key.endsWith(suffix)) {
+    const inner = key.slice(pluginPrefix.length, -suffix.length);
+    let decoded = inner;
+    try {
+      decoded = decodeURIComponent(inner);
+    } catch {
+      // keep inner if malformed
+    }
+    const exact = decoded.match(/^t3-inbox:(draft_[a-zA-Z0-9_-]+)$/);
+    return exact?.[1] ?? null;
+  }
+
+  let decoded = key;
+  try {
+    decoded = decodeURIComponent(key);
+  } catch {
+    // keep raw
+  }
+  const direct = decoded.match(/^t3-inbox:(draft_[a-zA-Z0-9_-]+)$/);
+  return direct?.[1] ?? null;
+}
 
 export function draftStorageKeyFor(draftId: string): string {
   return `t3-inbox:${draftId}`;
@@ -108,6 +179,33 @@ export function readCloudroomPluginDraft(draftId: string): ParsedCloudroomDraft 
   }
 }
 
+/** Read live text & attachment count from a composer handle (uses live `.draft` getter when present). */
+export function readLiveHandleState(handle: CompatComposerHandle): {
+  text: string;
+  attachmentCount: number;
+  projectId: string | null;
+} {
+  let text = "";
+  let attachmentCount = 0;
+  try {
+    const liveDraft = handle.draft;
+    if (liveDraft && typeof liveDraft === "object") {
+      text = typeof liveDraft.text === "string" ? liveDraft.text : handle.text ?? "";
+      attachmentCount = Array.isArray(liveDraft.attachments)
+        ? liveDraft.attachments.length
+        : handle.attachmentCount ?? 0;
+    } else {
+      text = handle.text ?? "";
+      attachmentCount = handle.attachmentCount ?? 0;
+    }
+  } catch {
+    text = handle.text ?? "";
+    attachmentCount = handle.attachmentCount ?? 0;
+  }
+  const projectId = handle.scope?.kind === "new-thread" ? handle.scope.projectId ?? null : null;
+  return { text, attachmentCount, projectId };
+}
+
 export function clearComposerSafely(handle: CompatComposerHandle | null | undefined): boolean {
   if (!handle) return false;
   try {
@@ -124,17 +222,24 @@ export function clearComposerSafely(handle: CompatComposerHandle | null | undefi
       return true;
     }
   } catch {
-    // Handle may have been invalidated.
+    // Handle may no longer be active.
   }
   return false;
 }
 
-function loadInitialState(): DraftStoreState {
+function currentRouteComposeDraftId(): string | null {
+  if (typeof window === "undefined") return null;
+  const match = window.location.pathname.match(/\/compose\/(draft_[a-zA-Z0-9_-]+)\/?$/);
+  return match?.[1] ?? null;
+}
+
+export function loadInitialState(): DraftStoreState {
   if (typeof window === "undefined") {
     return { newThreadDrafts: {}, threadDrafts: {}, activeDraftId: null };
   }
   const newThreadDrafts: Record<string, SavedNewThreadDraft> = {};
   const threadDrafts: Record<string, SavedThreadDraftPreview> = {};
+  const routeDraftId = currentRouteComposeDraftId();
 
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -142,45 +247,27 @@ function loadInitialState(): DraftStoreState {
       const parsed = JSON.parse(raw) as Partial<DraftStoreState>;
       if (parsed && typeof parsed.newThreadDrafts === "object" && parsed.newThreadDrafts !== null) {
         for (const [id, entry] of Object.entries(parsed.newThreadDrafts)) {
-          if (!entry || typeof entry !== "object") continue;
-          // Prefer Cloudroom's ground-truth promptbox draft if present in localStorage.
+          if (!entry || typeof entry !== "object" || tombstonedDraftIds.has(id)) continue;
+          // Ground truth: only retain drafts whose Cloudroom promptbox key still exists!
           const live = readCloudroomPluginDraft(id);
-          const text = live ? live.text : typeof entry.text === "string" ? entry.text : "";
-          const attachmentCount = live
-            ? live.attachmentCount
-            : typeof entry.attachmentCount === "number"
-              ? entry.attachmentCount
-              : 0;
-          if (text.trim().length === 0 && attachmentCount === 0) continue;
+          if (!live) continue;
+          // Preserve `listed: false` when reloading the exact brand-new draft URL.
+          const isUnlistedCurrentRoute = entry.listed === false && routeDraftId === id;
           newThreadDrafts[id] = {
             id,
             projectId: typeof entry.projectId === "string" ? entry.projectId : null,
-            text,
-            attachmentCount,
-            listed: true,
+            text: live.text,
+            attachmentCount: live.attachmentCount,
+            listed: !isUnlistedCurrentRoute,
             createdAt: typeof entry.createdAt === "number" ? entry.createdAt : Date.now(),
-            updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : Date.now(),
-          };
-        }
-      }
-      if (parsed && typeof parsed.threadDrafts === "object" && parsed.threadDrafts !== null) {
-        for (const [tid, entry] of Object.entries(parsed.threadDrafts)) {
-          if (!entry || typeof entry !== "object") continue;
-          const text = typeof entry.text === "string" ? entry.text : "";
-          const attachmentCount = typeof entry.attachmentCount === "number" ? entry.attachmentCount : 0;
-          if (text.trim().length === 0 && attachmentCount === 0) continue;
-          threadDrafts[tid] = {
-            threadId: tid,
-            text,
-            attachmentCount,
             updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : Date.now(),
           };
         }
       }
     }
 
-    // Reconcile any Cloudroom promptbox keys on startup so reloads never drop drafts
-    // and existing threads with unsent text immediately show the T3 Notepad indicator!
+    // Reconcile directly against Cloudroom's live localStorage keys for BOTH plugin drafts
+    // and existing threads (building `threadDrafts` strictly from live keys so stale entries never linger).
     const pluginPrefix = `${CLOUDROOM_PROMPT_PREFIX}-plugin-draft-`;
     const threadPrefix = `${CLOUDROOM_PROMPT_PREFIX}-thread-`;
     const suffix = `-${CLOUDROOM_PROMPT_VERSION}`;
@@ -197,7 +284,7 @@ function loadInitialState(): DraftStoreState {
         }
         const match = decoded.match(/^t3-inbox:(draft_[a-zA-Z0-9_-]+)$/);
         const draftId = match?.[1];
-        if (!draftId || draftId in newThreadDrafts) continue;
+        if (!draftId || draftId in newThreadDrafts || tombstonedDraftIds.has(draftId)) continue;
         const parsed = parseCloudroomPromptboxRaw(window.localStorage.getItem(k));
         if (!parsed) continue;
         const now = Date.now();
@@ -206,7 +293,7 @@ function loadInitialState(): DraftStoreState {
           projectId: null,
           text: parsed.text,
           attachmentCount: parsed.attachmentCount,
-          listed: true,
+          listed: routeDraftId !== draftId,
           createdAt: now,
           updatedAt: now,
         };
@@ -225,10 +312,8 @@ function loadInitialState(): DraftStoreState {
             threadId,
             text: parsed.text,
             attachmentCount: parsed.attachmentCount,
-            updatedAt: threadDrafts[threadId]?.updatedAt ?? Date.now(),
+            updatedAt: Date.now(),
           };
-        } else {
-          delete threadDrafts[threadId];
         }
       }
     }
@@ -274,7 +359,12 @@ if (typeof window !== "undefined") {
   window.addEventListener("storage", (event) => {
     if (event.key === STORAGE_KEY) {
       const next = loadInitialState();
-      state = { ...next, activeDraftId: state.activeDraftId };
+      // Preserve our tab's active unlisted draft so another window never promotes it mid-typing.
+      const activeId = state.activeDraftId;
+      if (activeId && state.newThreadDrafts[activeId] && !state.newThreadDrafts[activeId]!.listed) {
+        next.newThreadDrafts[activeId] = state.newThreadDrafts[activeId]!;
+      }
+      state = { ...next, activeDraftId: activeId };
       emit();
     }
   });
@@ -286,9 +376,9 @@ function emit() {
 
 export function generateDraftId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `draft_${crypto.randomUUID().slice(0, 10)}`;
+    return `draft_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
   }
-  return `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  return `draft_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
 }
 
 export function getDraftById(draftId: string | null | undefined): SavedNewThreadDraft | null {
@@ -305,8 +395,10 @@ export function setActiveComposeDraftId(draftId: string | null) {
 
 /**
  * Sync live edits for a T3 Compose draft.
- * `allowEmptyDelete` must be true only when the user actually cleared text in this session,
- * preventing transient frame-0 empty renders on mount or project-switch from wiping a draft!
+ * - `allowEmptyDelete` is true only after non-empty content was observed in this session.
+ * - Preserves `listed: false` on brand-new drafts while editing.
+ * - Does not emit unnecessary sidebar re-renders while typing on an unlisted or frozen active draft
+ *   unless visibility-relevant state changed.
  */
 export function syncComposeDraft(input: {
   draftId: string;
@@ -314,6 +406,7 @@ export function syncComposeDraft(input: {
   text: string;
   attachmentCount: number;
   allowEmptyDelete?: boolean;
+  allowProjectOverwrite?: boolean;
   handle?: CompatComposerHandle | null;
 }) {
   if (tombstonedDraftIds.has(input.draftId)) return;
@@ -326,6 +419,25 @@ export function syncComposeDraft(input: {
 
   if (!hasContent) {
     if (!existing || !input.allowEmptyDelete) return;
+    // Match T3 Code: while editing an already-listed draft, keep its row stable until leave/submit.
+    if (existing.listed && state.activeDraftId === input.draftId) {
+      if (existing.text === "" && existing.attachmentCount === 0) return;
+      state = {
+        ...state,
+        newThreadDrafts: {
+          ...state.newThreadDrafts,
+          [input.draftId]: {
+            ...existing,
+            text: "",
+            attachmentCount: 0,
+            updatedAt: Date.now(),
+          },
+        },
+      };
+      schedulePersist();
+      emit();
+      return;
+    }
     const next = { ...state.newThreadDrafts };
     delete next[input.draftId];
     state = { ...state, newThreadDrafts: next };
@@ -334,10 +446,15 @@ export function syncComposeDraft(input: {
     return;
   }
 
+  const nextProjectId =
+    existing && existing.projectId !== null && !input.allowProjectOverwrite
+      ? existing.projectId
+      : input.projectId ?? existing?.projectId ?? null;
+
   if (
     existing &&
     existing.text === input.text &&
-    existing.projectId === input.projectId &&
+    existing.projectId === nextProjectId &&
     existing.attachmentCount === input.attachmentCount
   ) {
     return;
@@ -350,7 +467,7 @@ export function syncComposeDraft(input: {
       ...state.newThreadDrafts,
       [input.draftId]: {
         id: input.draftId,
-        projectId: input.projectId ?? existing?.projectId ?? null,
+        projectId: nextProjectId,
         text: input.text,
         attachmentCount: input.attachmentCount,
         listed: existing?.listed ?? false,
@@ -381,29 +498,42 @@ export function updateComposeDraftProject(draftId: string, projectId: string | n
 
 /**
  * Park a T3 Compose draft as a visible yellow card at the top of the sidebar.
- * Reconciles with both the retained composer handle and Cloudroom's localStorage key
- * so fast navigation before React commits can never drop typed text.
+ * Trusts the live composer handle even when empty (so clearing & leaving within 250ms
+ * never resurrects stale text from Cloudroom's debounced localStorage!).
  */
 export function parkComposeDraft(draftId: string, fallbackProjectId?: string | null) {
   if (tombstonedDraftIds.has(draftId)) return;
 
   const existing = state.newThreadDrafts[draftId];
   const handle = composeDraftHandles.get(draftId);
-  const fromHandleText = handle ? handle.text ?? "" : "";
-  const fromHandleAttachments = handle ? handle.attachmentCount ?? 0 : 0;
-  const fromStorage = readCloudroomPluginDraft(draftId);
 
-  const text =
-    fromHandleText.trim().length > 0
-      ? fromHandleText
-      : fromStorage?.text ?? existing?.text ?? "";
-  const attachmentCount =
-    fromHandleAttachments > 0
-      ? fromHandleAttachments
-      : fromStorage?.attachmentCount ?? existing?.attachmentCount ?? 0;
+  let text: string;
+  let attachmentCount: number;
+  let handleProjectId: string | null = null;
+
+  if (handle) {
+    const live = readLiveHandleState(handle);
+    text = live.text;
+    attachmentCount = live.attachmentCount;
+    handleProjectId = live.projectId;
+  } else {
+    const fromStorage = readCloudroomPluginDraft(draftId);
+    text = fromStorage?.text ?? existing?.text ?? "";
+    attachmentCount = fromStorage?.attachmentCount ?? existing?.attachmentCount ?? 0;
+  }
 
   const hasContent = text.trim().length > 0 || attachmentCount > 0;
   if (!hasContent) {
+    composeDraftHandles.delete(draftId);
+    if (typeof window !== "undefined") {
+      try {
+        // Clear underlying Cloudroom promptbox key too so a cleared draft left within
+        // Cloudroom's 250ms debounce can never resurrect on Cmd+R reload.
+        window.localStorage.removeItem(cloudroomPluginDraftLocalStorageKey(draftId));
+      } catch {
+        // ignore
+      }
+    }
     if (existing) {
       const next = { ...state.newThreadDrafts };
       delete next[draftId];
@@ -421,7 +551,7 @@ export function parkComposeDraft(draftId: string, fallbackProjectId?: string | n
       ...state.newThreadDrafts,
       [draftId]: {
         id: draftId,
-        projectId: existing?.projectId ?? fallbackProjectId ?? null,
+        projectId: existing?.projectId ?? handleProjectId ?? fallbackProjectId ?? null,
         text,
         attachmentCount,
         listed: true,
@@ -436,7 +566,7 @@ export function parkComposeDraft(draftId: string, fallbackProjectId?: string | n
 
 /** Delete a draft card after confirmed successful thread spawn. */
 export function completeComposeDraftOnSubmit(draftId: string) {
-  tombstonedDraftIds.add(draftId);
+  addTombstone(draftId);
   composeDraftHandles.delete(draftId);
   if (typeof window !== "undefined") {
     try {
@@ -458,7 +588,7 @@ export function completeComposeDraftOnSubmit(draftId: string) {
 
 /** Discard a yellow draft card (from hover X or context menu). */
 export function discardNewThreadDraft(draftId: string) {
-  tombstonedDraftIds.add(draftId);
+  addTombstone(draftId);
   const handle = composeDraftHandles.get(draftId);
   if (handle) {
     clearComposerSafely(handle);
@@ -492,37 +622,69 @@ export function discardNewThreadDraft(draftId: string) {
 /**
  * Migrate any unsent text sitting in Cloudroom's native `/` root compose draft
  * (`room.promptbox.contents-draft-3`) into an isolated T3 Compose yellow draft card
- * and clear the native root draft synchronously. Preserves full raw JSON (mentions + attachments).
+ * and clear the native root draft synchronously.
  */
 export function registerNativeRootComposerHandle(handle: CompatComposerHandle) {
+  // Only accept Cloudroom's own native `/` root composer (never another plugin's composer!).
+  if (handle.key && handle.key !== NATIVE_ROOT_DRAFT_KEY) return;
+  if (extractDraftIdFromComposerKey(handle.key) !== null) return;
   rootNewThreadHandle = handle;
+}
+
+export function unregisterNativeRootComposerHandle(handle: CompatComposerHandle) {
+  if (rootNewThreadHandle === handle) {
+    rootNewThreadHandle = null;
+  }
 }
 
 export function migrateNativeRootDraftIfAny(projectId: string | null = null): string | null {
   let text = "";
   let attachmentCount = 0;
   let rawJson: string | null = null;
+  let resolvedProjectId = projectId;
 
-  if (typeof window !== "undefined") {
-    try {
-      const parsed = parseCloudroomPromptboxRaw(window.localStorage.getItem(NATIVE_ROOT_DRAFT_KEY));
-      if (parsed) {
-        text = parsed.text;
-        attachmentCount = parsed.attachmentCount;
-        rawJson = parsed.raw;
-      }
-    } catch {
-      // ignore
+  const handle = rootNewThreadHandle;
+  const diskParsed =
+    typeof window !== "undefined"
+      ? parseCloudroomPromptboxRaw(window.localStorage.getItem(NATIVE_ROOT_DRAFT_KEY))
+      : null;
+
+  if (handle) {
+    const live = readLiveHandleState(handle);
+    if (resolvedProjectId === null && live.projectId) {
+      resolvedProjectId = live.projectId;
     }
+    if (live.text.trim().length > 0 || live.attachmentCount > 0) {
+      text = live.text;
+      attachmentCount = live.attachmentCount;
+      // Use full disk JSON if text matches (preserves mentions & attachments), else serialize live draft.
+      if (diskParsed && diskParsed.text === live.text && diskParsed.attachmentCount === live.attachmentCount) {
+        rawJson = diskParsed.raw;
+      } else {
+        const liveDraft = handle.draft;
+        rawJson = JSON.stringify({
+          text: live.text,
+          ...(liveDraft?.mentions && liveDraft.mentions.length > 0 ? { mentions: liveDraft.mentions } : {}),
+          attachments: liveDraft?.attachments ?? [],
+        });
+      }
+    }
+  } else if (diskParsed) {
+    text = diskParsed.text;
+    attachmentCount = diskParsed.attachmentCount;
+    rawJson = diskParsed.raw;
   }
 
-  if (text.trim().length === 0 && attachmentCount === 0 && rootNewThreadHandle) {
-    const hText = rootNewThreadHandle.text ?? "";
-    const hAtt = rootNewThreadHandle.attachmentCount ?? 0;
-    if (hText.trim().length > 0 || hAtt > 0) {
-      text = hText;
-      attachmentCount = hAtt;
-      rawJson = JSON.stringify({ text: hText, attachments: [] });
+  // Detach & clear root handle immediately so an unmounted handle can never duplicate on repeat calls!
+  rootNewThreadHandle = null;
+  if (handle) {
+    clearComposerSafely(handle);
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.removeItem(NATIVE_ROOT_DRAFT_KEY);
+    } catch {
+      // ignore
     }
   }
 
@@ -534,12 +696,10 @@ export function migrateNativeRootDraftIfAny(projectId: string | null = null): st
   if (typeof window !== "undefined" && rawJson) {
     try {
       window.localStorage.setItem(cloudroomPluginDraftLocalStorageKey(id), rawJson);
-      window.localStorage.removeItem(NATIVE_ROOT_DRAFT_KEY);
     } catch {
       // ignore
     }
   }
-  clearComposerSafely(rootNewThreadHandle);
 
   state = {
     ...state,
@@ -547,7 +707,7 @@ export function migrateNativeRootDraftIfAny(projectId: string | null = null): st
       ...state.newThreadDrafts,
       [id]: {
         id,
-        projectId,
+        projectId: resolvedProjectId,
         text,
         attachmentCount,
         listed: true,
@@ -654,6 +814,24 @@ function getSnapshot(): DraftStoreState {
 
 export function useDraftStore(): DraftStoreState {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/** Narrow selector for new-thread drafts only (immune to typing in existing threads!). */
+export function useNewThreadDrafts(): Record<string, SavedNewThreadDraft> {
+  return useSyncExternalStore(
+    subscribe,
+    () => state.newThreadDrafts,
+    () => state.newThreadDrafts,
+  );
+}
+
+/** Narrow selector for active compose draft ID only. */
+export function useActiveDraftId(): string | null {
+  return useSyncExternalStore(
+    subscribe,
+    () => state.activeDraftId,
+    () => null,
+  );
 }
 
 /**

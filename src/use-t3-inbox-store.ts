@@ -22,6 +22,7 @@ import {
   type ProjectIconColor,
   type ProjectIconConfig,
   type ProjectIconKind,
+  type ProjectScriptRecord,
   type ThreadIssueRecord,
   type ThreadIssueState,
   type ThreadIssueTracker,
@@ -36,6 +37,7 @@ interface StoreSnapshot {
   projectIconsById: ReadonlyMap<string, ProjectIconConfig>;
   faviconsByProjectId: ReadonlyMap<string, string | null>;
   issuesByThreadId: ReadonlyMap<string, readonly ThreadIssueRecord[]>;
+  projectScriptsByProjectId: ReadonlyMap<string, readonly ProjectScriptRecord[]>;
   hosts: readonly HostSummary[];
   hostsById: ReadonlyMap<string, HostSummary>;
   defaultProjectsRoot: string;
@@ -67,6 +69,12 @@ export interface T3InboxStore extends StoreSnapshot {
   }) => Promise<void>;
   updateIssueState: (id: string, state: ThreadIssueState) => void;
   removeIssue: (id: string) => void;
+  addProjectScript: (input: {
+    projectId: string;
+    name: string;
+    command: string;
+  }) => Promise<ProjectScriptRecord | null>;
+  deleteProjectScript: (id: string, projectId: string) => void;
   refreshFavicons: () => Promise<void>;
 }
 
@@ -75,14 +83,18 @@ const LIFECYCLE_ONLY_REASONS = new Set([
   "unsettle",
   "snooze",
   "unsnooze",
-  "ack-woke",
+  "acknowledge-woke",
   "pr-merged-settle",
   "auto-settle-pref",
   "thread-active",
   "thread-idle",
   "thread-failed",
   "interaction-wake",
-  "bulk-settle",
+  "settle-older",
+  "cli-settle",
+  "cli-unsettle",
+  "cli-snooze",
+  "cli-wake",
 ]);
 
 let snapshot: StoreSnapshot = {
@@ -91,6 +103,7 @@ let snapshot: StoreSnapshot = {
   projectIconsById: new Map(),
   faviconsByProjectId: new Map(),
   issuesByThreadId: new Map(),
+  projectScriptsByProjectId: new Map(),
   hosts: [],
   hostsById: new Map(),
   defaultProjectsRoot: "",
@@ -144,6 +157,18 @@ function buildIssuesMap(rows: readonly ThreadIssueRecord[]): ReadonlyMap<string,
   return map;
 }
 
+function buildScriptsMap(
+  rows: readonly ProjectScriptRecord[],
+): ReadonlyMap<string, readonly ProjectScriptRecord[]> {
+  const map = new Map<string, ProjectScriptRecord[]>();
+  for (const script of rows) {
+    const list = map.get(script.projectId);
+    if (list) list.push(script);
+    else map.set(script.projectId, [script]);
+  }
+  return map;
+}
+
 function runFullRefresh(rpc: InboxRpc) {
   void rpc
     .call("bootstrap", null)
@@ -155,6 +180,7 @@ function runFullRefresh(rpc: InboxRpc) {
         projectIconsById: new Map(res.projectIcons.map((i) => [i.projectId, i])),
         faviconsByProjectId: new Map(res.projectFavicons.map((f) => [f.projectId, f.dataUrl])),
         issuesByThreadId: buildIssuesMap(res.threadIssues),
+        projectScriptsByProjectId: buildScriptsMap(res.projectScripts),
         hosts: res.hosts,
         hostsById: new Map(res.hosts.map((h) => [h.id, h])),
         defaultProjectsRoot: res.defaultProjectsRoot,
@@ -456,6 +482,36 @@ const stableActions = {
     emit();
     const rpc = activeRpc;
     if (rpc) void rpc.call("removeIssue", { id }).catch(() => scheduleRealtimeRefresh("full"));
+  },
+
+  async addProjectScript(input: { projectId: string; name: string; command: string }) {
+    const rpc = activeRpc;
+    if (!rpc) return null;
+    const created = await rpc.call("addProjectScript", {
+      projectId: input.projectId,
+      name: input.name,
+      command: input.command,
+    });
+    const nextMap = new Map(snapshot.projectScriptsByProjectId);
+    const prev = nextMap.get(created.projectId) ?? [];
+    nextMap.set(created.projectId, [...prev, created]);
+    snapshot = { ...snapshot, projectScriptsByProjectId: nextMap };
+    emit();
+    return created;
+  },
+
+  deleteProjectScript(id: string, projectId: string) {
+    const nextMap = new Map<string, readonly ProjectScriptRecord[]>();
+    for (const [pid, list] of snapshot.projectScriptsByProjectId.entries()) {
+      const filtered = pid === projectId ? list.filter((s) => s.id !== id) : list;
+      if (filtered.length > 0) nextMap.set(pid, filtered);
+    }
+    snapshot = { ...snapshot, projectScriptsByProjectId: nextMap };
+    emit();
+    const rpc = activeRpc;
+    if (rpc) {
+      void rpc.call("deleteProjectScript", { id, projectId }).catch(() => scheduleRealtimeRefresh("full"));
+    }
   },
 
   async refreshFavicons() {

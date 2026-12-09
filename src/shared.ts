@@ -82,6 +82,177 @@ export interface SkillSummary {
   origin: "project" | "user" | "cloudroom";
 }
 
+export interface ProjectScriptRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  command: string;
+  createdAt: number;
+}
+
+export interface GitChangedFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface ThreadGitDetails {
+  isGitRepo: boolean;
+  repoRoot: string | null;
+  branch: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  additions: number;
+  deletions: number;
+  dirtyCount: number;
+  hasStagedChanges: boolean;
+  files: readonly GitChangedFile[];
+  checkedAt: number;
+}
+
+export type OpenInAppTarget = "vscode" | "cursor" | "finder" | "terminal";
+
+/**
+ * Parse NUL-delimited (`-z`) `git status --porcelain=v1 -b -z` and `git diff --numstat -z`
+ * into structured T3 git details. Handles renames, spaces, and non-ASCII filenames accurately.
+ */
+export function parseGitDetailsOutput(params: {
+  porcelainBranchZOutput: string;
+  numstatZOutput: string;
+  repoRoot?: string | null;
+  untrackedLineCounts?: ReadonlyMap<string, number>;
+  checkedAt?: number;
+}): ThreadGitDetails {
+  const statusTokens = params.porcelainBranchZOutput.split("\0");
+  let branch: string | null = null;
+  let upstream: string | null = null;
+  let ahead = 0;
+  let behind = 0;
+  let hasStagedChanges = false;
+
+  const statusByPath = new Map<string, string>();
+
+  for (let i = 0; i < statusTokens.length; i++) {
+    const token = statusTokens[i];
+    if (!token) continue;
+
+    if (token.startsWith("## ")) {
+      const header = token.slice(3).trim();
+      if (header.startsWith("No commits yet on ")) {
+        branch = header.slice("No commits yet on ".length).trim() || null;
+      } else if (header.startsWith("Initial commit on ")) {
+        branch = header.slice("Initial commit on ".length).trim() || null;
+      } else if (header.startsWith("HEAD (no branch)")) {
+        branch = "HEAD";
+      } else {
+        const bracketMatch = header.match(/\[([^\]]+)\]\s*$/);
+        const branchPart = bracketMatch
+          ? header.slice(0, bracketMatch.index).trim()
+          : header;
+        const [localBranch, remoteBranch] = branchPart.split("...");
+        branch = localBranch?.trim() || null;
+        upstream = remoteBranch?.trim() || null;
+        if (bracketMatch?.[1]) {
+          const aheadMatch = bracketMatch[1].match(/ahead\s+(\d+)/);
+          const behindMatch = bracketMatch[1].match(/behind\s+(\d+)/);
+          if (aheadMatch?.[1]) ahead = Number.parseInt(aheadMatch[1], 10) || 0;
+          if (behindMatch?.[1]) behind = Number.parseInt(behindMatch[1], 10) || 0;
+        }
+      }
+      continue;
+    }
+
+    if (token.length < 4) continue;
+    const x = token[0] ?? " ";
+    const y = token[1] ?? " ";
+    const xy = `${x}${y}`;
+    const filePath = token.slice(3);
+
+    // In `git status --porcelain=v1 -z`, renames/copies emit `XY newPath\0oldPath\0`.
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      i += 1; // Consume the following original path token.
+    }
+
+    if (!filePath) continue;
+    if (x !== " " && x !== "?") {
+      hasStagedChanges = true;
+    }
+    const status = xy === "??" ? "?" : xy.trim() || "M";
+    statusByPath.set(filePath, status);
+  }
+
+  // In `git diff --numstat -z`:
+  // - Normal file: `<add>\t<del>\t<path>\0`
+  // - Rename/copy: `<add>\t<del>\t\0<oldPath>\0<newPath>\0`
+  const statsByPath = new Map<string, { additions: number; deletions: number }>();
+  const numstatTokens = params.numstatZOutput.split("\0");
+  for (let i = 0; i < numstatTokens.length; i++) {
+    const token = numstatTokens[i];
+    if (!token) continue;
+    const firstTab = token.indexOf("\t");
+    if (firstTab < 0) continue;
+    const secondTab = token.indexOf("\t", firstTab + 1);
+    if (secondTab < 0) continue;
+
+    const addStr = token.slice(0, firstTab);
+    const delStr = token.slice(firstTab + 1, secondTab);
+    const add = addStr === "-" ? 0 : Number.parseInt(addStr, 10) || 0;
+    const del = delStr === "-" ? 0 : Number.parseInt(delStr, 10) || 0;
+    let filePath = token.slice(secondTab + 1);
+
+    if (filePath === "") {
+      // Rename/copy entry: next two NUL-separated tokens are oldPath, then newPath.
+      const newPath = numstatTokens[i + 2] ?? "";
+      i += 2;
+      filePath = newPath;
+    }
+    if (!filePath) continue;
+
+    const prev = statsByPath.get(filePath);
+    if (prev) {
+      prev.additions += add;
+      prev.deletions += del;
+    } else {
+      statsByPath.set(filePath, { additions: add, deletions: del });
+    }
+  }
+
+  const allPaths = new Set<string>([...statusByPath.keys(), ...statsByPath.keys()]);
+  const files: GitChangedFile[] = [];
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+
+  for (const filePath of allPaths) {
+    const status = statusByPath.get(filePath) ?? "M";
+    const diffStat = statsByPath.get(filePath);
+    const untrackedAdds = status === "?" ? (params.untrackedLineCounts?.get(filePath) ?? 0) : 0;
+    const additions = (diffStat?.additions ?? 0) + untrackedAdds;
+    const deletions = diffStat?.deletions ?? 0;
+    totalAdditions += additions;
+    totalDeletions += deletions;
+    files.push({ path: filePath, status, additions, deletions });
+  }
+
+  files.sort((a, b) => a.path.localeCompare(b.path));
+
+  return {
+    isGitRepo: true,
+    repoRoot: params.repoRoot ?? null,
+    branch,
+    upstream,
+    ahead,
+    behind,
+    additions: totalAdditions,
+    deletions: totalDeletions,
+    dirtyCount: files.length,
+    hasStagedChanges,
+    files: files.slice(0, 150),
+    checkedAt: params.checkedAt ?? Date.now(),
+  };
+}
+
 export interface DollarTriggerMatch {
   start: number;
   end: number;

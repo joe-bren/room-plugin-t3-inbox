@@ -4,20 +4,23 @@
 // and T3-style project creation (new repo, local folder, Git URL / GitHub clone).
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
 import {
   classifyHostMachine,
+  parseGitDetailsOutput,
   PROJECT_ICON_COLOR_VALUES,
   T3_INBOX_CHANNEL,
   type HostSummary,
   type ProjectFaviconInfo,
   type ProjectIconConfig,
+  type ProjectScriptRecord,
   type SkillSummary,
+  type ThreadGitDetails,
   type ThreadIssueRecord,
   type ThreadLifecycleRecord,
 } from "./src/shared";
@@ -53,6 +56,14 @@ const migrations = [
    )`,
   `CREATE INDEX IF NOT EXISTS idx_thread_issues_thread_id ON thread_issues (thread_id)`,
   `ALTER TABLE thread_lifecycle ADD COLUMN auto_settle_disabled INTEGER NOT NULL DEFAULT 0`,
+  `CREATE TABLE IF NOT EXISTS project_scripts (
+     id         TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL,
+     name       TEXT NOT NULL,
+     command    TEXT NOT NULL,
+     created_at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_project_scripts_project_id ON project_scripts (project_id)`,
 ];
 
 const colorSchema = z.enum(PROJECT_ICON_COLOR_VALUES);
@@ -122,6 +133,38 @@ const skillSummarySchema = z.object({
   origin: z.enum(["project", "user", "cloudroom"]),
 });
 
+const projectScriptSchema = z.object({
+  id: z.string(),
+  projectId: z.string(),
+  name: z.string(),
+  command: z.string(),
+  createdAt: z.number(),
+});
+
+const gitChangedFileSchema = z.object({
+  path: z.string(),
+  status: z.string(),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+});
+
+const threadGitDetailsSchema = z.object({
+  isGitRepo: z.boolean(),
+  repoRoot: z.string().nullable(),
+  branch: z.string().nullable(),
+  upstream: z.string().nullable(),
+  ahead: z.number().int().nonnegative(),
+  behind: z.number().int().nonnegative(),
+  additions: z.number().int().nonnegative(),
+  deletions: z.number().int().nonnegative(),
+  dirtyCount: z.number().int().nonnegative(),
+  hasStagedChanges: z.boolean(),
+  files: z.array(gitChangedFileSchema),
+  checkedAt: z.number(),
+});
+
+const openInAppTargetSchema = z.enum(["vscode", "cursor", "finder", "terminal"]);
+
 const threadIdInput = z.object({ threadId: z.string().trim().min(1) }).strict();
 
 export const t3InboxRpcContract = defineRpcContract({
@@ -131,6 +174,7 @@ export const t3InboxRpcContract = defineRpcContract({
       lifecycle: z.array(lifecycleRowSchema),
       projectIcons: z.array(projectIconSchema),
       threadIssues: z.array(threadIssueSchema),
+      projectScripts: z.array(projectScriptSchema),
       hosts: z.array(hostSummarySchema),
       projectFavicons: z.array(projectFaviconSchema),
       defaultProjectsRoot: z.string(),
@@ -288,6 +332,59 @@ export const t3InboxRpcContract = defineRpcContract({
       path: z.string(),
     }),
   },
+  getThreadGitDetails: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        force: z.boolean().optional(),
+      })
+      .strict(),
+    output: threadGitDetailsSchema,
+  },
+  openInApp: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        app: openInAppTargetSchema,
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  gitCommit: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        message: z.string().trim().min(1).max(500),
+        push: z.boolean().optional(),
+        paths: z.array(z.string().min(1).max(600)).max(200).optional(),
+      })
+      .strict(),
+    output: z.object({
+      ok: z.boolean(),
+      committed: z.boolean(),
+      pushed: z.boolean(),
+      summary: z.string(),
+    }),
+  },
+  addProjectScript: {
+    input: z
+      .object({
+        projectId: z.string().trim().min(1),
+        name: z.string().trim().min(1).max(80),
+        command: z.string().trim().min(1).max(500),
+      })
+      .strict(),
+    output: projectScriptSchema,
+  },
+  deleteProjectScript: {
+    input: z
+      .object({
+        id: z.string().trim().min(1),
+        projectId: z.string().trim().min(1),
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
 });
 
 interface LifecycleDbRow {
@@ -317,6 +414,14 @@ interface ThreadIssueDbRow {
   url: string | null;
   state: string;
   tracker: string;
+  created_at: number;
+}
+
+interface ProjectScriptDbRow {
+  id: string;
+  project_id: string;
+  name: string;
+  command: string;
   created_at: number;
 }
 
@@ -483,6 +588,11 @@ export default async function plugin(room: RoomPluginApi) {
     replaceDefaultNewThread: {
       type: "boolean",
       label: "Replace New thread button & Cmd+N with T3 New Thread",
+      default: true,
+    },
+    showThreadDetailsCard: {
+      type: "boolean",
+      label: "Show floating T3 Thread Details card in wide chat panes",
       default: true,
     },
   });
@@ -707,6 +817,235 @@ export default async function plugin(room: RoomPluginApi) {
       source: "manual",
       createdAt: row.created_at,
     }));
+
+  const readAllProjectScripts = (): ProjectScriptRecord[] =>
+    (
+      db
+        .prepare(
+          `SELECT id, project_id, name, command, created_at
+             FROM project_scripts
+            ORDER BY created_at ASC`,
+        )
+        .all() as ProjectScriptDbRow[]
+    ).map((row) => ({
+      id: row.id,
+      projectId: row.project_id,
+      name: row.name,
+      command: row.command,
+      createdAt: row.created_at,
+    }));
+
+  // 5-second TTL git details cache with in-flight deduplication and generation tracking.
+  const GIT_DETAILS_CACHE_TTL_MS = 5_000;
+  const GIT_DETAILS_CACHE_MAX = 64;
+  const gitDetailsCache = new Map<string, ThreadGitDetails>();
+  const gitDetailsInFlight = new Map<string, Promise<ThreadGitDetails>>();
+  const gitGenerationByPath = new Map<string, number>();
+
+  const bumpGitGeneration = (canonicalPath: string): number => {
+    const next = (gitGenerationByPath.get(canonicalPath) ?? 0) + 1;
+    gitGenerationByPath.set(canonicalPath, next);
+    gitDetailsCache.delete(canonicalPath);
+    return next;
+  };
+
+  const setBoundedGitCache = (canonicalPath: string, details: ThreadGitDetails) => {
+    if (!gitDetailsCache.has(canonicalPath) && gitDetailsCache.size >= GIT_DETAILS_CACHE_MAX) {
+      const firstKey = gitDetailsCache.keys().next().value;
+      if (firstKey !== undefined) gitDetailsCache.delete(firstKey);
+    }
+    gitDetailsCache.set(canonicalPath, details);
+  };
+
+  const validateLocalDirectory = (rawPath: string): string | null => {
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.includes("\0") || trimmed.startsWith("-")) return null;
+    const expanded = trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : trimmed;
+    if (!isAbsolute(expanded)) return null;
+    try {
+      const canonical = realpathSync(resolve(expanded));
+      const st = statSync(canonical);
+      if (!st.isDirectory()) return null;
+      return canonical;
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Server-authoritative workspace lookup: resolves a thread's verified local directory
+   * from Cloudroom SDK metadata (never trusts arbitrary caller-supplied filesystem paths).
+   */
+  const resolveAuthorizedThreadWorkspace = async (
+    threadId: string,
+  ): Promise<{ canonicalDir: string; hostId: string; projectId: string } | null> => {
+    try {
+      const thread = await room.sdk.threads.get({ threadId });
+      if (!thread || thread.executionTarget === "cloud" || !thread.environmentId) return null;
+      const env = await room.sdk.environments.get({ environmentId: thread.environmentId });
+      if (!env || !env.path) return null;
+      const hosts = await readHosts(false);
+      const host = hosts.find((h) => h.id === env.hostId);
+      if (host && (!host.isLocal || host.isCloud)) return null;
+      const canonicalDir = validateLocalDirectory(env.path);
+      if (!canonicalDir) return null;
+      return { canonicalDir, hostId: env.hostId, projectId: thread.projectId };
+    } catch {
+      return null;
+    }
+  };
+
+  const isSafeRelativePathInsideRoot = (repoRoot: string, relPath: string): string | null => {
+    if (!relPath || relPath.includes("\0") || isAbsolute(relPath)) return null;
+    const fullPath = resolve(repoRoot, relPath);
+    const rel = relative(repoRoot, fullPath);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null;
+    return fullPath;
+  };
+
+  const countUntrackedLines = (repoRoot: string, porcelainZOutput: string): Map<string, number> => {
+    const counts = new Map<string, number>();
+    let checked = 0;
+    const tokens = porcelainZOutput.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!token) continue;
+      if (token.startsWith("R") || token.startsWith("C")) {
+        i += 1;
+        continue;
+      }
+      if (!token.startsWith("?? ")) continue;
+      if (checked >= 30) break;
+      const rel = token.slice(3);
+      if (!rel || rel.endsWith("/")) continue;
+      const fullPath = isSafeRelativePathInsideRoot(repoRoot, rel);
+      if (!fullPath) continue;
+      checked += 1;
+      try {
+        // Use lstatSync so symlinks pointing outside the repository are never followed.
+        const st = lstatSync(fullPath);
+        if (!st.isFile() || st.isSymbolicLink() || st.size === 0 || st.size > 256 * 1024) continue;
+        const buf = readFileSync(fullPath);
+        if (buf.includes(0)) continue; // Skip binary files.
+        const text = buf.toString("utf8");
+        const lines = text.endsWith("\n") ? text.split("\n").length - 1 : text.split("\n").length;
+        counts.set(rel, Math.max(0, lines));
+      } catch {
+        // Ignore unreadable files.
+      }
+    }
+    return counts;
+  };
+
+  const emptyGitDetails = (): ThreadGitDetails => ({
+    isGitRepo: false,
+    repoRoot: null,
+    branch: null,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    additions: 0,
+    deletions: 0,
+    dirtyCount: 0,
+    hasStagedChanges: false,
+    files: [],
+    checkedAt: Date.now(),
+  });
+
+  const readThreadGitDetails = async (
+    canonicalDir: string,
+    force = false,
+  ): Promise<ThreadGitDetails> => {
+    const cached = gitDetailsCache.get(canonicalDir);
+    if (!force && cached && Date.now() - cached.checkedAt < GIT_DETAILS_CACHE_TTL_MS) {
+      return cached;
+    }
+    const existingFlight = gitDetailsInFlight.get(canonicalDir);
+    if (!force && existingFlight) return existingFlight;
+
+    const startGen = force ? bumpGitGeneration(canonicalDir) : (gitGenerationByPath.get(canonicalDir) ?? 0);
+
+    let task: Promise<ThreadGitDetails> | null = null;
+    task = (async (): Promise<ThreadGitDetails> => {
+      let repoRoot: string;
+      try {
+        const { stdout: topLevel } = await execFileAsync(
+          "git",
+          ["rev-parse", "--show-toplevel"],
+          { cwd: canonicalDir, timeout: 5_000 },
+        );
+        const trimmedRoot = topLevel.trim();
+        if (!trimmedRoot) {
+          const empty = emptyGitDetails();
+          if ((gitGenerationByPath.get(canonicalDir) ?? 0) === startGen) {
+            setBoundedGitCache(canonicalDir, empty);
+          }
+          return empty;
+        }
+        repoRoot = realpathSync(resolve(trimmedRoot));
+      } catch {
+        const empty = emptyGitDetails();
+        if ((gitGenerationByPath.get(canonicalDir) ?? 0) === startGen) {
+          setBoundedGitCache(canonicalDir, empty);
+        }
+        return empty;
+      }
+
+      try {
+        // Use `-unormal` + `-z` + `core.quotepath=false` so large untracked dirs never overflow maxBuffer
+        // and spaces/non-ASCII/renames parse cleanly.
+        const { stdout: porcelainZ } = await execFileAsync(
+          "git",
+          ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-b", "-unormal", "-z"],
+          { cwd: repoRoot, timeout: 8_000, maxBuffer: 8 * 1024 * 1024 },
+        );
+
+        let numstatZ = "";
+        try {
+          const res = await execFileAsync(
+            "git",
+            ["-c", "core.quotepath=false", "diff", "--numstat", "-z", "HEAD"],
+            { cwd: repoRoot, timeout: 8_000, maxBuffer: 8 * 1024 * 1024 },
+          );
+          numstatZ = res.stdout;
+        } catch {
+          // Unborn repo (no HEAD yet): diff working tree against the empty tree object
+          // so staged + unstaged edits are counted cleanly without double-counting.
+          const emptyTree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+          const res = await execFileAsync(
+            "git",
+            ["-c", "core.quotepath=false", "diff", "--numstat", "-z", emptyTree],
+            { cwd: repoRoot, timeout: 5_000, maxBuffer: 4 * 1024 * 1024 },
+          ).catch(() => ({ stdout: "" }));
+          numstatZ = res.stdout;
+        }
+
+        const untrackedCounts = countUntrackedLines(repoRoot, porcelainZ);
+        const parsed = parseGitDetailsOutput({
+          porcelainBranchZOutput: porcelainZ,
+          numstatZOutput: numstatZ,
+          repoRoot,
+          untrackedLineCounts: untrackedCounts,
+          checkedAt: Date.now(),
+        });
+
+        if ((gitGenerationByPath.get(canonicalDir) ?? 0) === startGen) {
+          setBoundedGitCache(canonicalDir, parsed);
+        }
+        return parsed;
+      } catch {
+        // Do NOT cache transient git errors (e.g. lock contention / timeout) as "not a git repo".
+        return cached ?? { ...emptyGitDetails(), isGitRepo: true, repoRoot };
+      } finally {
+        if (gitDetailsInFlight.get(canonicalDir) === task) {
+          gitDetailsInFlight.delete(canonicalDir);
+        }
+      }
+    })();
+
+    gitDetailsInFlight.set(canonicalDir, task);
+    return task;
+  };
 
   let cachedHosts: HostSummary[] = [];
   let hostsFetchedAt = 0;
@@ -1021,6 +1360,7 @@ export default async function plugin(room: RoomPluginApi) {
         lifecycle: readAllLifecycle(),
         projectIcons: readAllProjectIcons(),
         threadIssues: readAllIssues(),
+        projectScripts: readAllProjectScripts(),
         hosts: cachedHosts,
         projectFavicons: getCachedFavicons(),
         defaultProjectsRoot: resolveDefaultProjectsRoot(currentSettings.defaultProjectsRoot),
@@ -1410,6 +1750,220 @@ export default async function plugin(room: RoomPluginApi) {
         path: targetPath,
       };
     },
+
+    async getThreadGitDetails({ threadId, force }) {
+      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+      if (!workspace) {
+        const empty = emptyGitDetails();
+        return { ...empty, files: [] };
+      }
+      const details = await readThreadGitDetails(workspace.canonicalDir, force === true);
+      return {
+        ...details,
+        files: [...details.files],
+      };
+    },
+
+    async openInApp({ threadId, app }) {
+      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+      if (!workspace) {
+        throw new Error("Thread does not have an accessible local workspace directory.");
+      }
+      const dir = workspace.canonicalDir;
+      if (process.platform === "darwin") {
+        if (app === "vscode") {
+          try {
+            await execFileAsync("open", ["-a", "Visual Studio Code", dir], { timeout: 8_000 });
+          } catch {
+            await execFileAsync("code", [dir], { timeout: 8_000 });
+          }
+        } else if (app === "cursor") {
+          try {
+            await execFileAsync("open", ["-a", "Cursor", dir], { timeout: 8_000 });
+          } catch {
+            await execFileAsync("cursor", [dir], { timeout: 8_000 });
+          }
+        } else if (app === "terminal") {
+          await execFileAsync("open", ["-a", "Terminal", dir], { timeout: 8_000 });
+        } else {
+          await execFileAsync("open", [dir], { timeout: 8_000 });
+        }
+        return { ok: true };
+      }
+
+      if (app === "vscode") {
+        await execFileAsync("code", [dir], { timeout: 8_000 });
+      } else if (app === "cursor") {
+        await execFileAsync("cursor", [dir], { timeout: 8_000 });
+      } else if (app === "terminal") {
+        try {
+          await execFileAsync("x-terminal-emulator", ["--working-directory", dir], {
+            timeout: 8_000,
+          });
+        } catch {
+          await execFileAsync("xdg-open", [dir], { timeout: 8_000 });
+        }
+      } else {
+        await execFileAsync("xdg-open", [dir], { timeout: 8_000 });
+      }
+      return { ok: true };
+    },
+
+    async gitCommit({ threadId, message, push, paths }) {
+      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+      if (!workspace) {
+        throw new Error("Thread does not have an accessible local git workspace.");
+      }
+      const cleanMessage = message.trim();
+      if (!cleanMessage) {
+        throw new Error("Commit message cannot be empty.");
+      }
+
+      const { stdout: topLevel } = await execFileAsync(
+        "git",
+        ["rev-parse", "--show-toplevel"],
+        { cwd: workspace.canonicalDir, timeout: 5_000 },
+      );
+      const repoRoot = realpathSync(resolve(topLevel.trim()));
+
+      // Determine whether the user already staged changes; if not, stage ONLY the reviewed paths
+      // shown in the card (validating each is relative & inside repoRoot).
+      let hasPreStaged = false;
+      try {
+        await execFileAsync("git", ["diff", "--cached", "--quiet"], {
+          cwd: repoRoot,
+          timeout: 5_000,
+        });
+        hasPreStaged = false;
+      } catch {
+        hasPreStaged = true;
+      }
+
+      const stagedByUs: string[] = [];
+      if (!hasPreStaged) {
+        const candidatePaths = paths && paths.length > 0 ? paths : [];
+        if (candidatePaths.length === 0) {
+          throw new Error("No files to commit.");
+        }
+        for (const rel of candidatePaths) {
+          if (!isSafeRelativePathInsideRoot(repoRoot, rel)) {
+            throw new Error(`Refusing to stage unsafe path: ${rel}`);
+          }
+          stagedByUs.push(rel);
+        }
+        await execFileAsync("git", ["add", "-A", "--", ...stagedByUs], {
+          cwd: repoRoot,
+          timeout: 15_000,
+        });
+      }
+
+      let commitOut = "";
+      try {
+        const res = await execFileAsync("git", ["commit", "-m", cleanMessage], {
+          cwd: repoRoot,
+          timeout: 20_000,
+        });
+        commitOut = res.stdout;
+      } catch (err) {
+        // Restore index if we staged files and commit failed (e.g. pre-commit hook).
+        if (stagedByUs.length > 0) {
+          await execFileAsync("git", ["reset", "-q", "--", ...stagedByUs], {
+            cwd: repoRoot,
+            timeout: 10_000,
+          }).catch(() => {});
+        }
+        const detail =
+          err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string" && err.stderr.trim()
+            ? err.stderr.trim().split(/\r?\n/)[0]
+            : err instanceof Error
+              ? err.message
+              : "Git commit failed";
+        throw new Error(detail);
+      }
+
+      // Commit succeeded — invalidate cache immediately before attempting any push!
+      bumpGitGeneration(workspace.canonicalDir);
+      const firstLine =
+        commitOut.split(/\r?\n/).find((l) => l.trim().length > 0)?.trim() ?? "Committed";
+
+      if (!push) {
+        return { ok: true, committed: true, pushed: false, summary: firstLine };
+      }
+
+      // Isolate upstream check so a real push failure never falls back to `origin`.
+      let hasUpstream = false;
+      try {
+        await execFileAsync(
+          "git",
+          ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+          { cwd: repoRoot, timeout: 5_000 },
+        );
+        hasUpstream = true;
+      } catch {
+        hasUpstream = false;
+      }
+
+      try {
+        if (hasUpstream) {
+          await execFileAsync("git", ["push"], { cwd: repoRoot, timeout: 30_000 });
+        } else {
+          const { stdout: branchOut } = await execFileAsync(
+            "git",
+            ["rev-parse", "--abbrev-ref", "HEAD"],
+            { cwd: repoRoot, timeout: 5_000 },
+          );
+          const branch = branchOut.trim();
+          if (!branch || branch === "HEAD") {
+            throw new Error("Cannot push detached HEAD without an upstream.");
+          }
+          await execFileAsync("git", ["push", "-u", "--", "origin", branch], {
+            cwd: repoRoot,
+            timeout: 30_000,
+          });
+        }
+        bumpGitGeneration(workspace.canonicalDir);
+        return { ok: true, committed: true, pushed: true, summary: `${firstLine} & pushed` };
+      } catch (err) {
+        const pushDetail =
+          err && typeof err === "object" && "stderr" in err && typeof err.stderr === "string" && err.stderr.trim()
+            ? err.stderr.trim().split(/\r?\n/)[0]
+            : err instanceof Error
+              ? err.message
+              : "Push failed";
+        return {
+          ok: true,
+          committed: true,
+          pushed: false,
+          summary: `${firstLine} (push failed: ${pushDetail})`,
+        };
+      }
+    },
+
+    async addProjectScript({ projectId, name, command }) {
+      const projects = await room.sdk.projects.list({ includePersonal: true });
+      if (!projects.some((p) => p.id === projectId)) {
+        throw new Error("Unknown project.");
+      }
+      const record: ProjectScriptRecord = {
+        id: randomUUID().slice(0, 12),
+        projectId,
+        name: name.trim(),
+        command: command.trim(),
+        createdAt: Date.now(),
+      };
+      db.prepare(
+        `INSERT INTO project_scripts (id, project_id, name, command, created_at)
+         VALUES (?, ?, ?, ?, ?)`,
+      ).run(record.id, record.projectId, record.name, record.command, record.createdAt);
+      publish("project-script");
+      return record;
+    },
+
+    async deleteProjectScript({ id, projectId }) {
+      db.prepare(`DELETE FROM project_scripts WHERE id = ? AND project_id = ?`).run(id, projectId);
+      publish("project-script");
+      return { ok: true };
+    },
   });
 
   // Track active working timers, completion pop-up timestamps, and early snooze wakes.
@@ -1596,5 +2150,8 @@ export default async function plugin(room: RoomPluginApi) {
 
   room.onDispose(() => {
     faviconCache.clear();
+    gitDetailsCache.clear();
+    gitDetailsInFlight.clear();
+    gitGenerationByPath.clear();
   });
 }

@@ -17,7 +17,8 @@ import {
   generateDraftId,
   migrateNativeRootDraftIfAny,
   parkComposeDraft,
-  useDraftStore,
+  useActiveDraftId,
+  useNewThreadDrafts,
 } from "./draft-store";
 import {
   partitionT3Inbox,
@@ -60,7 +61,8 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const { values: settingsValues } = useSettings();
   const navigate = useRoomNavigate();
   const store = useT3InboxStore();
-  const draftState = useDraftStore();
+  const newThreadDrafts = useNewThreadDrafts();
+  const activeDraftId = useActiveDraftId();
 
   const workingShelfEnabled = settingsValues?.workingShelfEnabled !== false;
   const showHostName = settingsValues?.showHostName !== false;
@@ -82,16 +84,30 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const [issueThreadId, setIssueThreadId] = useState<string | null>(null);
   const [iconProjectId, setIconProjectId] = useState<string | null>(null);
 
+  const scopedProjectId = scope === ALL_PROJECTS ? null : scope;
+  const scopedProjectIdRef = useRef<string | null>(scopedProjectId);
+  scopedProjectIdRef.current = scopedProjectId;
+
   const openFreshBlankDraft = useCallback(() => {
-    if (draftState.activeDraftId) {
-      parkComposeDraft(draftState.activeDraftId);
+    if (activeDraftId) {
+      parkComposeDraft(activeDraftId);
     } else {
       migrateNativeRootDraftIfAny();
+    }
+    if (scopedProjectIdRef.current) {
+      try {
+        window.localStorage.setItem(
+          "room-plugin-t3-inbox:last-compose-project",
+          scopedProjectIdRef.current,
+        );
+      } catch {
+        // Ignore storage errors.
+      }
     }
     const freshId = generateDraftId();
     navigate.toPluginPanel("compose", { subPath: freshId });
     onNavigate();
-  }, [draftState.activeDraftId, navigate, onNavigate]);
+  }, [activeDraftId, navigate, onNavigate]);
 
   const openFreshBlankDraftRef = useRef(openFreshBlankDraft);
   openFreshBlankDraftRef.current = openFreshBlankDraft;
@@ -164,16 +180,23 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   // If the user lands on Cloudroom's native `/` route (cold launch, back button, etc.),
   // migrate any unsent native root draft into a yellow card and redirect to T3 New Thread.
   useEffect(() => {
-    if (!replaceDefaultNewThread || typeof window === "undefined") return;
-    if (activeThreadId !== null) {
-      migrateNativeRootDraftIfAny();
-      return;
-    }
-    if (window.location.pathname === "/") {
-      migrateNativeRootDraftIfAny();
-      navigate.toPluginPanel("compose", { subPath: generateDraftId(), replace: true });
-    }
-  }, [replaceDefaultNewThread, activeThreadId, navigate]);
+    if (!replaceDefaultNewThread || typeof window === "undefined") return undefined;
+    const maybeRedirectRoot = () => {
+      if (activeThreadId !== null) {
+        migrateNativeRootDraftIfAny();
+        return;
+      }
+      if (window.location.pathname === "/") {
+        migrateNativeRootDraftIfAny();
+        navigate.toPluginPanel("compose", { subPath: generateDraftId(), replace: true });
+      }
+    };
+    maybeRedirectRoot();
+    window.addEventListener("popstate", maybeRedirectRoot);
+    return () => {
+      window.removeEventListener("popstate", maybeRedirectRoot);
+    };
+  }, [replaceDefaultNewThread, activeThreadId, activeDraftId, navigate]);
 
   const projectsById = useMemo(
     () => new Map(projects.map((project) => [project.id, project])),
@@ -184,8 +207,6 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     () => new Map(providers.map((provider) => [provider.id, provider])),
     [providers],
   );
-
-  const scopedProjectId = scope === ALL_PROJECTS ? null : scope;
 
   const partitioned = useMemo(
     () =>
@@ -221,15 +242,26 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     return map;
   }, [threads]);
 
-  // All parked independent new-thread drafts in scope, newest first.
+  // Exact T3 Code draft listing rule:
+  // - Brand-new drafts (`listed === false`) NEVER appear while you are still on them.
+  // - Once you leave a draft with content, `listed` becomes `true` and it stays listed
+  //   (including while reopened so its row doesn't jump around) until sent or discarded.
+  // - Sorted by `createdAt` desc (T3 order) so editing a reopened draft never reorders rows.
   const visibleDrafts = useMemo(() => {
-    const drafts = Object.values(draftState.newThreadDrafts).filter((draft) => {
-      if (scopedProjectId !== null && draft.projectId !== scopedProjectId) return false;
+    const scopedIsPersonal =
+      scopedProjectId !== null && projectsById.get(scopedProjectId)?.isPersonal === true;
+    const drafts = Object.values(newThreadDrafts).filter((draft) => {
+      if (!draft.listed) return false;
+      if (scopedProjectId !== null) {
+        const matchesScope =
+          draft.projectId === scopedProjectId || (scopedIsPersonal && draft.projectId === null);
+        if (!matchesScope) return false;
+      }
       const hasContent = draft.text.trim().length > 0 || draft.attachmentCount > 0;
-      return hasContent && (draft.listed || draft.id !== draftState.activeDraftId);
+      return hasContent || draft.id === activeDraftId;
     });
-    return drafts.sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [draftState.newThreadDrafts, draftState.activeDraftId, scopedProjectId]);
+    return drafts.sort((a, b) => b.createdAt - a.createdAt);
+  }, [newThreadDrafts, activeDraftId, scopedProjectId, projectsById]);
 
   const advanceIfActive = useCallback(
     (parkedThreadId: string) => {
@@ -394,7 +426,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
       <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
         <SidebarDraftBlock
           drafts={visibleDrafts}
-          activeDraftId={draftState.activeDraftId}
+          activeDraftId={activeDraftId}
           projectsById={projectsById}
           projectIconsById={store.projectIconsById}
           faviconsByProjectId={store.faviconsByProjectId}

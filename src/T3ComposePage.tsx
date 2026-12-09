@@ -1,6 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
-import { toast } from "sonner";
 import {
   experimental_NewThreadComposer as NewThreadComposer,
   experimental_useSidebarThreads as useSidebarThreads,
@@ -18,6 +17,7 @@ import {
   draftStorageKeyFor,
   generateDraftId,
   getDraftById,
+  isDraftTombstoned,
   parkComposeDraft,
   setActiveComposeDraftId,
   updateComposeDraftProject,
@@ -85,17 +85,15 @@ function matchesNoProjectQuery(query: string): boolean {
  *   provider, model, reasoning, Local, Local Worktree, Cloud, and multi-machine pickers.
  */
 export function T3ComposePage({ subPath }: PluginNavPanelProps) {
-  const sdk = useSdk();
   const navigate = useRoomNavigate();
-  const { projects } = useSidebarThreads();
-  const store = useT3InboxStore();
-  const draftState = useDraftStore();
 
   const normalizedSubPath = (subPath ?? "").trim().replace(/^\/+|\/+$/g, "");
-  const draftId = normalizedSubPath || null;
+  const isValidDraftId = /^draft_[A-Za-z0-9]+$/.test(normalizedSubPath);
+  const draftId =
+    isValidDraftId && !isDraftTombstoned(normalizedSubPath) ? normalizedSubPath : null;
 
-  // Bare `/plugins/t3-inbox/compose` immediately allocates a fresh blank draftId so every
-  // New Thread visit has its own isolated route & composer draftKey.
+  // Bare `/plugins/t3-inbox/compose` (or returning via Back to a discarded/submitted draft URL)
+  // immediately allocates a fresh blank draftId so every New Thread visit has an isolated draftKey.
   useEffect(() => {
     if (!draftId) {
       const freshId = generateDraftId();
@@ -103,11 +101,24 @@ export function T3ComposePage({ subPath }: PluginNavPanelProps) {
     }
   }, [draftId, navigate]);
 
+  if (!draftId) return null;
+  // Keyed by `draftId` so switching Draft A -> Draft B cleanly re-initializes `selectedProjectId`
+  // from Draft B's saved record (never leaking Draft A's project into Draft B!).
+  return <T3ComposeDraftView key={draftId} draftId={draftId} />;
+}
+
+function T3ComposeDraftView({ draftId }: { draftId: string }) {
+  const sdk = useSdk();
+  const navigate = useRoomNavigate();
+  const { projects } = useSidebarThreads();
+  const store = useT3InboxStore();
+  const draftState = useDraftStore();
+
   const selectedProjectIdRef = useRef<string | null>(null);
 
-  // Register active compose draft & park on leave.
-  useEffect(() => {
-    if (!draftId) return;
+  // Register active compose draft synchronously in useLayoutEffect (before child banner effects)
+  // and park it as a visible yellow draft card only when leaving this draft!
+  useLayoutEffect(() => {
     setActiveComposeDraftId(draftId);
     return () => {
       parkComposeDraft(draftId, selectedProjectIdRef.current);
@@ -128,53 +139,47 @@ export function T3ComposePage({ subPath }: PluginNavPanelProps) {
     [projects],
   );
 
-  // Initial project resolution for this draftId (draft's saved project > remembered > first project > personal).
-  const initialDraft = useMemo(() => (draftId ? getDraftById(draftId) : null), [draftId]);
+  // Initial project resolution for this draftId (existing draft's saved project — including null for
+  // No project — > remembered > first project > personal).
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(() => {
-    if (initialDraft?.projectId) return initialDraft.projectId;
+    const existing = getDraftById(draftId);
+    if (existing !== null) return existing.projectId;
     const remembered = readRememberedProjectId();
     if (remembered) return remembered;
     return null;
   });
+  const existingOnMountRef = useRef<boolean>(getDraftById(draftId) !== null);
   const [focusSeq, setFocusSeq] = useState(1);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   selectedProjectIdRef.current = selectedProjectId;
 
-  // Re-sync selectedProjectId when switching between drafts or once projects finish loading.
-  const prevDraftIdRef = useRef<string | null>(draftId);
+  // First-load fallback once projects finish loading (or if remembered project no longer exists).
   useEffect(() => {
-    if (prevDraftIdRef.current !== draftId) {
-      prevDraftIdRef.current = draftId;
-      const rec = draftId ? getDraftById(draftId) : null;
-      if (rec?.projectId && projectsById.has(rec.projectId)) {
-        setSelectedProjectId(rec.projectId);
-      } else {
-        const remembered = readRememberedProjectId();
-        if (remembered && projectsById.has(remembered)) {
-          setSelectedProjectId(remembered);
-        } else {
-          setSelectedProjectId(regularProjects[0]?.id ?? personalProject?.id ?? null);
+    if (projects.length === 0) return;
+    if (selectedProjectId === null) {
+      const existing = getDraftById(draftId);
+      if (existing !== null) {
+        if (existing.projectId && projectsById.has(existing.projectId)) {
+          setSelectedProjectId(existing.projectId);
+        } else if (existing.projectId === null && personalProject) {
+          setSelectedProjectId(personalProject.id);
         }
+        return;
       }
-      setFocusSeq((n) => n + 1);
-      return;
-    }
-
-    // First-load fallback if projects hadn't loaded yet when state initialized.
-    if (selectedProjectId === null && projects.length > 0) {
+      if (existingOnMountRef.current) return;
       const remembered = readRememberedProjectId();
       if (remembered && projectsById.has(remembered)) {
         setSelectedProjectId(remembered);
-      } else {
-        setSelectedProjectId(regularProjects[0]?.id ?? personalProject?.id ?? null);
+        return;
       }
-    } else if (selectedProjectId && projects.length > 0 && !projectsById.has(selectedProjectId)) {
+      setSelectedProjectId(regularProjects[0]?.id ?? personalProject?.id ?? null);
+    } else if (!projectsById.has(selectedProjectId)) {
       setSelectedProjectId(regularProjects[0]?.id ?? personalProject?.id ?? null);
     }
   }, [draftId, projects.length, projectsById, regularProjects, personalProject, selectedProjectId]);
 
   // Keep selectedProjectId in sync if the user changes the project picker inside Cloudroom's composer.
-  const liveDraft = draftId ? draftState.newThreadDrafts[draftId] ?? null : null;
+  const liveDraft = draftState.newThreadDrafts[draftId] ?? null;
   useEffect(() => {
     if (
       liveDraft?.projectId &&
@@ -196,35 +201,21 @@ export function T3ComposePage({ subPath }: PluginNavPanelProps) {
     const resolvedId = nextProjectId ?? personalProject?.id ?? null;
     setSelectedProjectId(resolvedId);
     writeRememberedProjectId(resolvedId);
-    if (draftId) {
-      updateComposeDraftProject(draftId, resolvedId);
-    }
+    updateComposeDraftProject(draftId, resolvedId);
     setFocusSeq((n) => n + 1);
   };
 
   const handleStartBlankDraft = () => {
-    if (draftId) {
-      parkComposeDraft(draftId, selectedProjectIdRef.current);
-    }
+    parkComposeDraft(draftId, selectedProjectIdRef.current);
     const freshId = generateDraftId();
     navigate.toPluginPanel("compose", { subPath: freshId });
   };
 
   const handleSubmit = async (request: NewThreadRequest) => {
-    if (!draftId) return;
-    try {
-      const created = await sdk.threads.spawn(request);
-      completeComposeDraftOnSubmit(draftId);
-      navigate.toThread(created.id);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not start thread");
-      throw err;
-    }
+    const created = await sdk.threads.spawn(request);
+    completeComposeDraftOnSubmit(draftId);
+    navigate.toThread(created.id);
   };
-
-  if (!draftId) {
-    return null;
-  }
 
   return (
     <div className="relative flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-background">

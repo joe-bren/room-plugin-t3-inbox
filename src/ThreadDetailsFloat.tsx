@@ -4,6 +4,7 @@ import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { toast } from "sonner";
 import {
+  ThreadChat,
   experimental_useSidebarThreadPullRequest as useSidebarThreadPullRequest,
   experimental_useSidebarThreads as useSidebarThreads,
   useRoomContext,
@@ -69,7 +70,6 @@ import {
   type HostMachineKind,
   type OpenInAppTarget,
   type ProjectScriptRecord,
-  type SubagentTranscript,
   type ThreadGitDetails,
   type ThreadIssueRecord,
 } from "./shared";
@@ -86,6 +86,37 @@ const MIN_INLINE_PANE_WIDTH = 1140;
 const MIN_INLINE_PANE_HEIGHT = 340;
 const INLINE_OPEN_STORAGE_KEY = "room-plugin-t3-inbox:thread-details-inline-open";
 const PREFERRED_OPEN_TARGET_STORAGE_KEY = "room-plugin-t3-inbox:preferred-editor";
+const HIDE_SIDE_CHAT_STYLE_ID = "t3-inbox-hide-side-chat";
+let hideSideChatRefCount = 0;
+
+/**
+ * Globally hides Cloudroom's floating "Side chat" header action across ALL threads
+ * (main threads, hidden child/subagent threads, and split panes) via a ref-counted
+ * stylesheet so there is zero flicker and zero DOM mutation race condition.
+ */
+export function useHideCloudroomSideChatButton(enabled: boolean) {
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined") return undefined;
+    hideSideChatRefCount += 1;
+    if (!document.getElementById(HIDE_SIDE_CHAT_STYLE_ID)) {
+      const style = document.createElement("style");
+      style.id = HIDE_SIDE_CHAT_STYLE_ID;
+      style.textContent = [
+        'header button[aria-label="Side chat"],',
+        '[data-thread-header-pane-actions] button[aria-label="Side chat"] {',
+        "  display: none !important;",
+        "}",
+      ].join("\n");
+      document.head.appendChild(style);
+    }
+    return () => {
+      hideSideChatRefCount = Math.max(0, hideSideChatRefCount - 1);
+      if (hideSideChatRefCount === 0) {
+        document.getElementById(HIDE_SIDE_CHAT_STYLE_ID)?.remove();
+      }
+    };
+  }, [enabled]);
+}
 
 // Exact T3 Code panel row tokens (threadDetailsPanelStyles.ts).
 const ROW_HOVER = "hover:bg-black/[0.04] dark:hover:bg-white/[0.08]";
@@ -175,29 +206,34 @@ function isRectInViewport(rect: DOMRect): boolean {
   );
 }
 
+function isElementOnScreen(el: HTMLElement): boolean {
+  if (!el.isConnected || el.offsetParent === null) return false;
+  if (el.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+    return false;
+  }
+  return isRectInViewport(el.getBoundingClientRect());
+}
+
 function isCloudroomRightPanelOpen(headerEl: HTMLElement | null): boolean {
   if (typeof document === "undefined") return false;
   // Cloudroom keeps closed right-panel drawers mounted off-screen (x > window.innerWidth)
-  // with offsetParent !== null; verify viewport intersection + this header's own toggle.
+  // with offsetParent !== null; check visible on-screen "Hide right panel" / right panel
+  // toolbar FIRST so an open right panel ALWAYS collapses the floating card immediately.
+  const openIndicators = document.querySelectorAll<HTMLElement>(
+    'button[aria-label^="Hide right panel"], button[aria-label*="Hide right panel" i], [role="toolbar"][aria-label="Right panel views"]',
+  );
+  for (const el of Array.from(openIndicators)) {
+    if (isElementOnScreen(el)) return true;
+  }
   if (headerEl) {
-    const showBtn = headerEl.querySelector<HTMLElement>(
-      'button[aria-label*="Show right panel" i][aria-expanded="false"]',
-    );
-    if (showBtn && isRectInViewport(showBtn.getBoundingClientRect())) {
-      return false;
-    }
     const expanded = headerEl.querySelector<HTMLElement>(
       'button[aria-expanded="true"][aria-label*="right panel" i]',
     );
-    if (expanded && isRectInViewport(expanded.getBoundingClientRect())) {
+    if (expanded && isElementOnScreen(expanded)) {
       return true;
     }
-  }
-  const hideBtns = document.querySelectorAll<HTMLElement>(
-    'button[aria-label^="Hide right panel"], button[aria-label*="Hide right panel"]',
-  );
-  for (const btn of Array.from(hideBtns)) {
-    if (isRectInViewport(btn.getBoundingClientRect())) return true;
   }
   return false;
 }
@@ -258,17 +294,6 @@ function useThreadPanePlacement(
     if (!headerEl) return undefined;
     const paneEl = headerEl.parentElement;
 
-    // Replace Cloudroom's misplaced floating "Side chat" button cleanly while mounted,
-    // restoring it on unmount so the top-right corner stays crisp for Thread Details.
-    const hiddenSideChatButtons = new Map<HTMLElement, string>();
-    const suppressSideChatButton = () => {
-      const btn = headerEl.querySelector<HTMLElement>('button[aria-label="Side chat"]');
-      if (btn && !hiddenSideChatButtons.has(btn)) {
-        hiddenSideChatButtons.set(btn, btn.style.display);
-        btn.style.display = "none";
-      }
-    };
-
     let disposed = false;
     let rafId: number | null = null;
     let interactionTimerId: number | null = null;
@@ -276,8 +301,6 @@ function useThreadPanePlacement(
     const measure = () => {
       rafId = null;
       if (disposed || !headerEl.isConnected) return;
-
-      suppressSideChatButton();
 
       const headerRect = headerEl.getBoundingClientRect();
       const paneVisible = isElementVisiblyUncovered(headerEl, headerRect);
@@ -381,10 +404,6 @@ function useThreadPanePlacement(
       window.removeEventListener("popstate", scheduleDelayedCheck);
       document.removeEventListener("click", handleClick, { capture: true });
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
-      for (const [btn, prevDisplay] of hiddenSideChatButtons.entries()) {
-        if (btn.isConnected) btn.style.display = prevDisplay;
-      }
-      hiddenSideChatButtons.clear();
     };
   }, [anchorEl, enabled, isCompactViewport, routeKey]);
 
@@ -435,7 +454,11 @@ function isChildAgentWorking(child: ChildAgentSummary): boolean {
  * - Automatically hides whenever the window narrows or Cloudroom's right side panel opens,
  *   showing a clean "Thread details" button in the header that pops open the card on demand.
  */
-export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThreadHeaderActionProps) {
+export function ThreadDetailsFloat({
+  threadId,
+  projectId,
+  isCompactViewport,
+}: PluginThreadHeaderActionProps) {
   const { threads, projects } = useSidebarThreads();
   const { pullRequest } = useSidebarThreadPullRequest(threadId);
   const { values: settingsValues } = useSettings();
@@ -447,13 +470,17 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
   const navigate = useRoomNavigate();
   const portalScopeProps = usePortalScopeProps();
 
+  const cardFeatureEnabled = settingsValues?.showThreadDetailsCard !== false;
+  useHideCloudroomSideChatButton(cardFeatureEnabled);
+
   // Cloudroom keeps prior thread panes mounted in the background when navigating to
-  // New Thread (/plugins/t3-inbox/compose/...), Settings, or another thread!
-  // Immediately suppress all document.body portals whenever this thread is NOT on an active thread view.
+  // New Thread (/plugins/t3-inbox/compose/...), Settings, or a child/other thread!
+  // Only the CURRENTLY FOCUSED thread (`roomContext.threadId === threadId`) may render
+  // document.body floating portals — preventing a cached parent thread card from bleeding
+  // over a child thread or its open right side panel.
   const isOnActiveThreadRoute =
-    activeComposeDraftId === null && roomContext.threadId !== null;
-  const showThreadDetailsCard =
-    settingsValues?.showThreadDetailsCard !== false && isOnActiveThreadRoute;
+    activeComposeDraftId === null && roomContext.threadId === threadId;
+  const showThreadDetailsCard = cardFeatureEnabled && isOnActiveThreadRoute;
 
   const [anchorEl, setAnchorEl] = useState<HTMLButtonElement | null>(null);
   const [inlineOpen, setInlineOpen] = useState<boolean>(readStoredInlineOpen);
@@ -487,9 +514,10 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     () => threads.find((t) => t.id === threadId) ?? null,
     [threads, threadId],
   );
+  const effectiveProjectId = thread?.projectId ?? projectId ?? null;
   const project = useMemo(
-    () => (thread ? projects.find((p) => p.id === thread.projectId) ?? null : null),
-    [projects, thread],
+    () => (effectiveProjectId ? projects.find((p) => p.id === effectiveProjectId) ?? null : null),
+    [projects, effectiveProjectId],
   );
 
   // Fetch ALL child/subagent threads from server (includes hidden Council/worker threads & archived!).
@@ -543,6 +571,16 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
   const parentThread = useMemo(() => parentOf(threads, threadId), [threads, threadId]);
 
   const hostInfo = thread?.host?.id ? store.hostsById.get(thread.host.id) ?? null : null;
+  const localHostFallback = useMemo(
+    () => store.hosts.find((h) => h.isLocal && !h.isCloud) ?? store.hosts[0] ?? null,
+    [store.hosts],
+  );
+
+  // Event-driven git details fetch (zero idle polling timers, race-safe with request sequence!).
+  const [gitDetails, setGitDetails] = useState<ThreadGitDetails | null>(null);
+  const [gitLoading, setGitLoading] = useState(false);
+  const gitReqSeqRef = useRef(0);
+
   const hostMeta = useMemo(() => {
     if (hostInfo) {
       return {
@@ -565,27 +603,40 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
         isCloud: c.isCloud,
       };
     }
+    if (gitDetails?.hostName) {
+      return {
+        name: gitDetails.hostName,
+        kind: (gitDetails.hostKind ?? "laptop") as HostMachineKind,
+        isLocal: gitDetails.isLocal,
+        isCloud: !gitDetails.isLocal,
+      };
+    }
+    if (localHostFallback) {
+      return {
+        name: localHostFallback.name,
+        kind: localHostFallback.kind,
+        isLocal: localHostFallback.isLocal,
+        isCloud: localHostFallback.isCloud,
+      };
+    }
     return {
       name: "Local",
       kind: "laptop" as HostMachineKind,
       isLocal: true,
       isCloud: false,
     };
-  }, [hostInfo, thread?.host, thread?.environment?.providerId]);
+  }, [hostInfo, thread?.host, thread?.environment?.providerId, gitDetails?.hostName, gitDetails?.hostKind, gitDetails?.isLocal, localHostFallback]);
 
-  const workspacePath = thread?.environment?.path ?? null;
+  const workspacePath = thread?.environment?.path ?? gitDetails?.workspacePath ?? null;
+  const shouldFetchGit = thread ? Boolean(thread.environment?.path && hostMeta.isLocal) : true;
   const isCardVisible =
-    (mode === "inline" && inlineOpen) || (mode === "popover" && popoverOpen);
-
-  // Event-driven git details fetch (zero idle polling timers, race-safe with request sequence!).
-  const [gitDetails, setGitDetails] = useState<ThreadGitDetails | null>(null);
-  const [gitLoading, setGitLoading] = useState(false);
-  const gitReqSeqRef = useRef(0);
+    (isOnActiveThreadRoute && mode === "inline" && inlineOpen) ||
+    (mode === "popover" && popoverOpen);
 
   const fetchGitDetails = useCallback(
     async (force = false) => {
       const reqSeq = ++gitReqSeqRef.current;
-      if (!workspacePath || !hostMeta.isLocal) {
+      if (!shouldFetchGit) {
         setGitDetails(null);
         setGitLoading(false);
         return;
@@ -604,7 +655,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
         }
       }
     },
-    [rpc, threadId, workspacePath, hostMeta.isLocal],
+    [rpc, threadId, shouldFetchGit],
   );
 
   // Immediately clear stale git state when switching threads or leaving a local workspace.
@@ -612,16 +663,16 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     gitReqSeqRef.current += 1;
     setGitDetails(null);
     setGitLoading(false);
-  }, [threadId, workspacePath, hostMeta.isLocal]);
+  }, [threadId, thread?.environment?.path, shouldFetchGit]);
 
   // Fetch git details & refresh child agents whenever the card becomes visible.
   useEffect(() => {
     if (!isCardVisible) return;
     void fetchThreadChildren();
-    if (workspacePath && hostMeta.isLocal) {
+    if (shouldFetchGit) {
       void fetchGitDetails(false);
     }
-  }, [isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails, fetchThreadChildren]);
+  }, [isCardVisible, shouldFetchGit, fetchGitDetails, fetchThreadChildren]);
 
   // Refresh git & children immediately when THIS thread's agent finishes a turn (working -> idle).
   const prevWorkingRef = useRef<{ threadId: string; working: boolean }>({
@@ -634,23 +685,23 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     prevWorkingRef.current = { threadId, working: workingNow };
     if (prev.threadId === threadId && prev.working && !workingNow) {
       void fetchThreadChildren();
-      if (isCardVisible && workspacePath && hostMeta.isLocal) {
+      if (isCardVisible && shouldFetchGit) {
         void fetchGitDetails(true);
       }
     }
-  }, [threadId, workingNow, isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails, fetchThreadChildren]);
+  }, [threadId, workingNow, isCardVisible, shouldFetchGit, fetchGitDetails, fetchThreadChildren]);
 
   useEffect(() => {
     if (!isCardVisible) return undefined;
     const onFocus = () => {
       void fetchThreadChildren();
-      if (workspacePath && hostMeta.isLocal) {
+      if (shouldFetchGit) {
         void fetchGitDetails(false);
       }
     };
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
-  }, [isCardVisible, workspacePath, hostMeta.isLocal, fetchGitDetails, fetchThreadChildren]);
+  }, [isCardVisible, shouldFetchGit, fetchGitDetails, fetchThreadChildren]);
 
   const manualIssues = store.issuesByThreadId.get(threadId) ?? EMPTY_ISSUES;
   const allIssues = useMemo(() => {
@@ -678,8 +729,8 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     return [...manualIssues, ...detected];
   }, [manualIssues, thread]);
 
-  const projectScripts = thread
-    ? store.projectScriptsByProjectId.get(thread.projectId) ?? EMPTY_SCRIPTS
+  const projectScripts = effectiveProjectId
+    ? store.projectScriptsByProjectId.get(effectiveProjectId) ?? EMPTY_SCRIPTS
     : EMPTY_SCRIPTS;
 
   const handleOpenIn = useCallback(
@@ -728,24 +779,24 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
 
   const handleOpenChangedFile = useCallback(
     (relPath: string) => {
-      if (!thread) return;
       const root = gitDetails?.repoRoot ?? workspacePath;
-      if (thread.host?.id && root) {
+      const effectiveHostId = thread?.host?.id ?? localHostFallback?.id ?? null;
+      if (effectiveHostId && root) {
         const cleanRoot = root.replace(/\/+$/u, "");
         navigate.experimental_openFilePreview({
-          target: { kind: "host", hostId: thread.host.id, path: `${cleanRoot}/${relPath}` },
+          target: { kind: "host", hostId: effectiveHostId, path: `${cleanRoot}/${relPath}` },
           location: null,
         });
         return;
       }
-      if (thread.environment?.id) {
+      if (thread?.environment?.id) {
         navigate.experimental_openFilePreview({
           target: { kind: "workspace", environmentId: thread.environment.id, path: relPath },
           location: null,
         });
       }
     },
-    [thread, gitDetails?.repoRoot, workspacePath, navigate],
+    [thread, localHostFallback?.id, gitDetails?.repoRoot, workspacePath, navigate],
   );
 
   const handleCommit = useCallback(
@@ -821,22 +872,25 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
     }
   };
 
-  if (!thread) return null;
+  if (!cardFeatureEnabled) return null;
 
   const failedChildCount = childAgents.filter(
     (c) => c.runtimeStatus === "error" || c.status === "failed",
   ).length;
   const workingChildCount =
-    childAgents.filter((c) => isChildAgentWorking(c)).length + thread.activity.backgroundAgents;
+    childAgents.filter((c) => isChildAgentWorking(c)).length + (thread?.activity.backgroundAgents ?? 0);
   const inputChildCount = childAgents.filter((c) => c.hasPendingInteraction).length;
   const hasAttentionDot =
     !isCardVisible && (failedChildCount > 0 || inputChildCount > 0 || workingChildCount > 0);
+  const inspectedSubagent = inspectedSubagentId
+    ? childAgents.find((c) => c.id === inspectedSubagentId) ?? null
+    : null;
 
   const cardBody = (
     <ThreadDetailsCardBody
-      key={thread.id}
+      key={threadId}
       thread={thread}
-      projectIsPersonal={project?.isPersonal === true}
+      projectIsPersonal={project?.isPersonal === true || effectiveProjectId === null}
       hostMeta={hostMeta}
       workspacePath={workspacePath}
       preferredTarget={preferredTarget}
@@ -861,11 +915,21 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
       onOpenUrl={(url) => navigate.openUrl(url)}
       onOpenIssueDialog={() => setIssueDialogOpen(true)}
       onRunScript={(script) => void handleRunScript(script)}
-      onAddScript={async (name, command) => {
-        const created = await store.addProjectScript({ projectId: thread.projectId, name, command });
-        return created !== null;
-      }}
-      onDeleteScript={(id) => store.deleteProjectScript(id, thread.projectId)}
+      onAddScript={
+        effectiveProjectId
+          ? async (name, command) => {
+              const created = await store.addProjectScript({
+                projectId: effectiveProjectId,
+                name,
+                command,
+              });
+              return created !== null;
+            }
+          : undefined
+      }
+      onDeleteScript={
+        effectiveProjectId ? (id) => store.deleteProjectScript(id, effectiveProjectId) : undefined
+      }
       onSelectSubagent={(childId, split) => {
         if (split) {
           setPopoverOpen(false);
@@ -985,6 +1049,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
       {isOnActiveThreadRoute && inspectedSubagentId ? (
         <SubagentSidePopup
           subagentId={inspectedSubagentId}
+          child={inspectedSubagent}
           top={mode === "inline" ? placement.top : 56}
           anchorRight={mode === "inline" ? placement.right + CARD_WIDTH + 10 : CARD_WIDTH + 24}
           maxHeight={mode === "inline" ? placement.maxHeight : 640}
@@ -1005,10 +1070,10 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
       {issueDialogOpen ? (
         <IssueDialog
           open
-          threadTitle={threadDisplayTitle(thread)}
+          threadTitle={thread ? threadDisplayTitle(thread) : "Thread"}
           issues={manualIssues}
           onClose={() => setIssueDialogOpen(false)}
-          onAttach={(input) => store.attachIssue({ threadId: thread.id, ...input })}
+          onAttach={(input) => store.attachIssue({ threadId, ...input })}
           onUpdateState={store.updateIssueState}
           onRemove={store.removeIssue}
           onOpenUrl={(url) => navigate.openUrl(url)}
@@ -2034,11 +2099,13 @@ function ChildAgentSummaryRow({
 
 /**
  * Floating side menu popup anchored to the LEFT of the Thread Details card when a user
- * clicks a subagent inside "Previous agents" — lets you inspect the subagent thread in full
+ * clicks a subagent inside "Previous agents" — renders Cloudroom's native `ThreadChat`
+ * so Markdown, code blocks, file links, tool calls, and live streaming match a main thread 1:1
  * without ever replacing the main thread!
  */
 function SubagentSidePopup({
   subagentId,
+  child,
   top,
   anchorRight,
   maxHeight,
@@ -2047,6 +2114,7 @@ function SubagentSidePopup({
   onOpenFull,
 }: {
   subagentId: string;
+  child: ChildAgentSummary | null;
   top: number;
   anchorRight: number;
   maxHeight: number;
@@ -2054,93 +2122,57 @@ function SubagentSidePopup({
   onOpenSplit: (id: string) => void;
   onOpenFull: (id: string) => void;
 }) {
-  const rpc = useRpc<typeof t3InboxRpcContract>();
   const portalScopeProps = usePortalScopeProps();
-  const [transcript, setTranscript] = useState<SubagentTranscript | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [expandedUserIds, setExpandedUserIds] = useState<ReadonlySet<string>>(new Set());
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const reqSeqRef = useRef(0);
 
-  const loadTranscript = useCallback(
-    async (silent = false) => {
-      const seq = ++reqSeqRef.current;
-      if (!silent) setLoading(true);
-      try {
-        const res = await rpc.call("getThreadTranscript", { threadId: subagentId });
-        if (reqSeqRef.current === seq) {
-          setTranscript(res);
-        }
-      } catch {
-        // Keep previous snapshot on transient error.
-      } finally {
-        if (reqSeqRef.current === seq) setLoading(false);
-      }
-    },
-    [rpc, subagentId],
-  );
-
-  useEffect(() => {
-    setTranscript(null);
-    setExpandedUserIds(new Set());
-    void loadTranscript(false);
-  }, [subagentId, loadTranscript]);
-
-  // Auto-refresh every 3s ONLY while this subagent is actively working.
-  const isWorking = Boolean(
-    transcript &&
-      (transcript.status === "active" ||
-        transcript.status === "starting" ||
-        transcript.status === "stopping"),
-  );
-  useEffect(() => {
-    if (!isWorking) return undefined;
-    const id = window.setInterval(() => {
-      void loadTranscript(true);
-    }, 3_000);
-    return () => window.clearInterval(id);
-  }, [isWorking, loadTranscript]);
-
-  // Close cleanly on Escape key.
+  // Close cleanly on Escape key unless the user is typing inside the embedded composer/input.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "TEXTAREA" ||
+          target.tagName === "INPUT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      onClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
-  const handleCopy = (text: string) => {
-    void navigator.clipboard?.writeText(text).then(
-      () => toast.success("Copied reply"),
-      () => toast.error("Could not copy"),
-    );
-  };
-
   if (typeof document === "undefined") return null;
 
-  const isFailed = transcript?.runtimeStatus === "error" || transcript?.status === "failed";
-  const clampedRight = Math.min(anchorRight, Math.max(12, window.innerWidth - 360));
-  const popupWidth = Math.min(440, Math.max(320, window.innerWidth - clampedRight - 24));
-  const popupMaxHeight = Math.max(280, Math.min(maxHeight, window.innerHeight - top - 24));
+  const isWorking = child ? isChildAgentWorking(child) : false;
+  const isFailed = child ? child.runtimeStatus === "error" || child.status === "failed" : false;
+  const needsInput = child?.hasPendingInteraction === true;
+
+  const clampedRight = Math.min(anchorRight, Math.max(12, window.innerWidth - 380));
+  const popupWidth = Math.min(560, Math.max(360, window.innerWidth - clampedRight - 20));
+  const popupHeight = Math.max(360, Math.min(maxHeight, window.innerHeight - top - 24));
 
   return createPortal(
     <section
       {...portalScopeProps}
-      aria-label={transcript ? `Subagent: ${transcript.title}` : "Subagent thread"}
+      data-room-portaled-overlay=""
+      aria-label={child ? `Subagent: ${child.title}` : "Subagent thread"}
       style={{
         position: "fixed",
         top,
         right: clampedRight,
         width: popupWidth,
-        maxHeight: popupMaxHeight,
+        height: popupHeight,
       }}
       className="z-40 flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover/98 text-popover-foreground shadow-2xl backdrop-blur-md"
     >
       {/* Header */}
       <div className="flex shrink-0 items-center gap-2 border-b border-border/70 px-3 py-2.5">
         <span className="shrink-0">
-          {isFailed ? (
+          {needsInput ? (
+            <MessageCircleQuestionIcon className="size-4 text-indigo-600 dark:text-indigo-300" />
+          ) : isFailed ? (
             <CircleAlertIcon className="size-4 text-destructive" />
           ) : isWorking ? (
             <CircleDashedIcon className="size-4 animate-spin text-sky-500" />
@@ -2150,11 +2182,11 @@ function SubagentSidePopup({
         </span>
         <div className="min-w-0 flex-1">
           <div className="truncate text-xs font-semibold text-foreground">
-            {transcript?.title ?? "Loading subagent…"}
+            {child?.title ?? "Subagent thread"}
           </div>
-          {transcript ? (
+          {child ? (
             <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
-              <span className="truncate">{transcript.model ?? transcript.providerId}</span>
+              <span className="truncate">{child.providerId}</span>
               <span>·</span>
               <span
                 className={cn(
@@ -2162,24 +2194,17 @@ function SubagentSidePopup({
                     ? "text-destructive"
                     : isWorking
                       ? "text-sky-500 dark:text-sky-400"
-                      : "text-emerald-500 dark:text-emerald-400",
+                      : needsInput
+                        ? "text-amber-500 dark:text-amber-400"
+                        : "text-emerald-500 dark:text-emerald-400",
                 )}
               >
-                {isFailed ? "Failed" : isWorking ? "Working" : "Done"}
+                {needsInput ? "Input" : isFailed ? "Failed" : isWorking ? "Working" : "Done"}
               </span>
             </div>
           ) : null}
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
-          <button
-            type="button"
-            title="Refresh"
-            aria-label="Refresh subagent output"
-            onClick={() => void loadTranscript(false)}
-            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-          >
-            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
-          </button>
           <button
             type="button"
             title="Open in split pane"
@@ -2210,80 +2235,15 @@ function SubagentSidePopup({
         </div>
       </div>
 
-      {/* Body */}
-      <div
-        ref={scrollRef}
-        className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 text-xs leading-relaxed"
-      >
-        {loading && !transcript ? (
-          <div className="py-8 text-center text-muted-foreground">Loading thread…</div>
-        ) : transcript && transcript.messages.length === 0 ? (
-          <div className="py-8 text-center text-muted-foreground">
-            {isWorking ? "Subagent is running…" : "No messages yet."}
-          </div>
-        ) : (
-          transcript?.messages.map((msg) => {
-            if (msg.role === "user") {
-              const isLong = msg.text.length > 260;
-              const isExpanded = expandedUserIds.has(msg.id);
-              return (
-                <div
-                  key={msg.id}
-                  className="rounded-xl border border-border/60 bg-muted/40 px-2.5 py-2 text-muted-foreground"
-                >
-                  <div className="mb-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wide text-muted-foreground/75">
-                    <span>Prompt</span>
-                    {isLong ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedUserIds((prev) => {
-                            const next = new Set(prev);
-                            if (next.has(msg.id)) next.delete(msg.id);
-                            else next.add(msg.id);
-                            return next;
-                          })
-                        }
-                        className="cursor-pointer normal-case tracking-normal text-foreground/75 hover:underline"
-                      >
-                        {isExpanded ? "Collapse" : "Expand"}
-                      </button>
-                    ) : null}
-                  </div>
-                  <div className="whitespace-pre-wrap break-words text-[11px] text-foreground/80">
-                    {isLong && !isExpanded ? `${msg.text.slice(0, 260)}…` : msg.text}
-                  </div>
-                </div>
-              );
-            }
-
-            return (
-              <div
-                key={msg.id}
-                className="group/msg relative rounded-xl border border-border/50 bg-background/55 px-3 py-2.5 text-foreground/90"
-              >
-                <button
-                  type="button"
-                  title="Copy reply"
-                  aria-label="Copy reply"
-                  onClick={() => handleCopy(msg.text)}
-                  className="absolute right-2 top-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-popover/90 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/msg:opacity-100"
-                >
-                  <CopyIcon className="size-3" />
-                </button>
-                <div className="whitespace-pre-wrap break-words text-xs leading-relaxed">
-                  {msg.text}
-                </div>
-              </div>
-            );
-          })
-        )}
-
-        {transcript?.error ? (
-          <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
-            {transcript.error}
-          </div>
-        ) : null}
+      {/* Native Cloudroom ThreadChat — exact 1:1 Markdown, code blocks, links, tool rows & streaming */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-background">
+        <ThreadChat
+          key={subagentId}
+          threadId={subagentId}
+          variant="compact"
+          layout="contained"
+          className="min-h-0 flex-1"
+        />
       </div>
     </section>,
     document.body,
@@ -2328,6 +2288,7 @@ export function ComposeDetailsFloat({
 
     let disposed = false;
     let rafId: number | null = null;
+    let interactionTimerId: number | null = null;
     const measure = () => {
       rafId = null;
       if (disposed || !el.isConnected) return;
@@ -2340,16 +2301,39 @@ export function ComposeDetailsFloat({
       if (disposed || rafId !== null) return;
       rafId = requestAnimationFrame(measure);
     };
+    const scheduleDelayed = () => {
+      if (disposed) return;
+      schedule();
+      if (interactionTimerId !== null) window.clearTimeout(interactionTimerId);
+      interactionTimerId = window.setTimeout(() => {
+        interactionTimerId = null;
+        schedule();
+      }, 280);
+    };
+    const handleClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target?.closest("button, a, [role='tab'], [role='menuitem']")) return;
+      scheduleDelayed();
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!e.metaKey && !e.ctrlKey && e.key !== "Escape") return;
+      scheduleDelayed();
+    };
 
     measure();
     const ro = new ResizeObserver(schedule);
     ro.observe(el);
     window.addEventListener("resize", schedule);
+    document.addEventListener("click", handleClick, { capture: true });
+    window.addEventListener("keydown", handleKeyDown, { capture: true });
     return () => {
       disposed = true;
       if (rafId !== null) cancelAnimationFrame(rafId);
+      if (interactionTimerId !== null) window.clearTimeout(interactionTimerId);
       ro.disconnect();
       window.removeEventListener("resize", schedule);
+      document.removeEventListener("click", handleClick, { capture: true });
+      window.removeEventListener("keydown", handleKeyDown, { capture: true });
     };
   }, [containerRef, showThreadDetailsCard]);
 

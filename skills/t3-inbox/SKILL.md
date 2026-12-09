@@ -26,3 +26,5 @@ Configure in Settings → Plugins → T3 Inbox or via `room-cli plugin config t3
 - `showBranchInSubtitle` (default `false`): show git branch on the bottom line of cards.
 - `autoAdvanceOnPark` (default `true`): automatically open the next inbox thread after settling or snoozing.
 - `autoSettleHours` (default `72`): automatically settle inactive read threads after N hours (`0` to disable).
+- `autoSettleOnPrMerge` (default `true`): automatically settle a thread when its linked PR merges.
+- `defaultProjectsRoot` (default `""`): default parent directory for T3 Add Project (`New project` and `Git / GitHub` clone).

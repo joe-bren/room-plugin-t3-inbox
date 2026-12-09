@@ -23,13 +23,19 @@ export interface T3InboxStore {
   projectIconsById: ReadonlyMap<string, ProjectIconConfig>;
   faviconsByProjectId: ReadonlyMap<string, string | null>;
   issuesByThreadId: ReadonlyMap<string, readonly ThreadIssueRecord[]>;
+  hosts: readonly HostSummary[];
   hostsById: ReadonlyMap<string, HostSummary>;
+  defaultProjectsRoot: string;
+  regeneratingTitleIds: ReadonlySet<string>;
   nowMs: number;
   settle: (threadId: string) => void;
+  settleOnPrMerge: (threadId: string) => void;
   unsettle: (threadId: string) => void;
+  setAutoSettleDisabled: (threadId: string, disabled: boolean) => void;
   snooze: (threadId: string, snoozedUntil: number) => void;
   unsnooze: (threadId: string) => void;
   acknowledgeWoke: (threadId: string, acknowledgedAt?: number) => void;
+  regenerateTitle: (threadId: string) => Promise<string | null>;
   setProjectIcon: (
     projectId: string,
     next: { kind: ProjectIconKind; value: string; color: ProjectIconColor | null },
@@ -58,8 +64,8 @@ export function useT3InboxStore(): T3InboxStore {
   const [threadIssues, setThreadIssues] = useState<ThreadIssueRecord[]>([]);
   const [hosts, setHosts] = useState<HostSummary[]>([]);
   const [favicons, setFavicons] = useState<Array<{ projectId: string; dataUrl: string | null }>>([]);
-
-  // Quantized minute clock + exact snooze-wake timer so snoozed threads wake on the exact second!
+  const [defaultProjectsRoot, setDefaultProjectsRoot] = useState("");
+  const [regeneratingIds, setRegeneratingIds] = useState<Set<string>>(() => new Set());
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const refresh = useCallback(() => {
@@ -71,6 +77,7 @@ export function useT3InboxStore(): T3InboxStore {
         setThreadIssues(res.threadIssues);
         setHosts(res.hosts);
         setFavicons(res.projectFavicons);
+        setDefaultProjectsRoot(res.defaultProjectsRoot);
         setLoaded(true);
       })
       .catch(() => {
@@ -90,13 +97,11 @@ export function useT3InboxStore(): T3InboxStore {
 
   useRealtime(T3_INBOX_CHANNEL, refresh);
 
-  // Regular minute tick for relative times & snooze countdown labels.
   useEffect(() => {
     const interval = setInterval(() => setNowMs(Date.now()), 30_000);
     return () => clearInterval(interval);
   }, []);
 
-  // Exact wake timer for the soonest snoozed thread (matches T3 Code's useSnoozeWakeClock).
   useEffect(() => {
     let soonest: number | null = null;
     for (const row of lifecycleRows) {
@@ -107,7 +112,6 @@ export function useT3InboxStore(): T3InboxStore {
       }
     }
     if (soonest === null) return;
-    // Cap timeout at 24h so setTimeout never overflows 32-bit signed int for indefinite snoozes.
     const delay = Math.min(Math.max(50, soonest - Date.now() + 100), 24 * 60 * 60 * 1000);
     const timer = setTimeout(() => setNowMs(Date.now()), delay);
     return () => clearTimeout(timer);
@@ -172,6 +176,40 @@ export function useT3InboxStore(): T3InboxStore {
     [optimisticUpdateLifecycle, rpc, refresh],
   );
 
+  const settleOnPrMerge = useCallback(
+    (threadId: string) => {
+      const at = Date.now();
+      optimisticUpdateLifecycle(threadId, (prev) => {
+        if (prev?.autoSettleDisabled || prev?.settledAt !== null) {
+          return (
+            prev ?? {
+              threadId,
+              settledAt: null,
+              snoozedUntil: null,
+              snoozedAt: null,
+              wokeAcknowledgedAt: null,
+              workingStartedAt: null,
+              lastCompletedAt: null,
+              autoSettleDisabled: false,
+            }
+          );
+        }
+        return {
+          threadId,
+          settledAt: at,
+          snoozedUntil: null,
+          snoozedAt: null,
+          wokeAcknowledgedAt: null,
+          workingStartedAt: prev?.workingStartedAt ?? null,
+          lastCompletedAt: prev?.lastCompletedAt ?? null,
+          autoSettleDisabled: false,
+        };
+      });
+      void rpc.call("settleOnPrMerge", { threadId }).catch(refresh);
+    },
+    [optimisticUpdateLifecycle, rpc, refresh],
+  );
+
   const unsettle = useCallback(
     (threadId: string) => {
       optimisticUpdateLifecycle(threadId, (prev) => ({
@@ -185,6 +223,23 @@ export function useT3InboxStore(): T3InboxStore {
         autoSettleDisabled: true,
       }));
       void rpc.call("unsettle", { threadId }).catch(refresh);
+    },
+    [optimisticUpdateLifecycle, rpc, refresh],
+  );
+
+  const setAutoSettleDisabled = useCallback(
+    (threadId: string, disabled: boolean) => {
+      optimisticUpdateLifecycle(threadId, (prev) => ({
+        threadId,
+        settledAt: disabled ? null : prev?.settledAt ?? null,
+        snoozedUntil: prev?.snoozedUntil ?? null,
+        snoozedAt: prev?.snoozedAt ?? null,
+        wokeAcknowledgedAt: prev?.wokeAcknowledgedAt ?? null,
+        workingStartedAt: prev?.workingStartedAt ?? null,
+        lastCompletedAt: prev?.lastCompletedAt ?? null,
+        autoSettleDisabled: disabled,
+      }));
+      void rpc.call("setAutoSettleDisabled", { threadId, disabled }).catch(refresh);
     },
     [optimisticUpdateLifecycle, rpc, refresh],
   );
@@ -240,6 +295,29 @@ export function useT3InboxStore(): T3InboxStore {
       void rpc.call("acknowledgeWoke", { threadId, acknowledgedAt: at }).catch(refresh);
     },
     [optimisticUpdateLifecycle, rpc, refresh],
+  );
+
+  const regenerateTitle = useCallback(
+    async (threadId: string): Promise<string | null> => {
+      setRegeneratingIds((prev) => {
+        const next = new Set(prev);
+        next.add(threadId);
+        return next;
+      });
+      try {
+        const res = await rpc.call("regenerateTitle", { threadId });
+        return res.title;
+      } catch {
+        return null;
+      } finally {
+        setRegeneratingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(threadId);
+          return next;
+        });
+      }
+    },
+    [rpc],
   );
 
   const setProjectIcon = useCallback(
@@ -329,13 +407,19 @@ export function useT3InboxStore(): T3InboxStore {
     projectIconsById,
     faviconsByProjectId,
     issuesByThreadId,
+    hosts,
     hostsById,
+    defaultProjectsRoot,
+    regeneratingTitleIds: regeneratingIds,
     nowMs,
     settle,
+    settleOnPrMerge,
     unsettle,
+    setAutoSettleDisabled,
     snooze,
     unsnooze,
     acknowledgeWoke,
+    regenerateTitle,
     setProjectIcon,
     clearProjectIcon,
     attachIssue,

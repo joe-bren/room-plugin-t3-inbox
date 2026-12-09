@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import * as SelectPrimitive from "@radix-ui/react-select";
 import {
   experimental_useProviders as useProviders,
@@ -10,7 +10,8 @@ import {
   type PluginThreadListProps,
 } from "@cloudroom-dev/plugin-sdk/app";
 import { cn } from "@/lib/utils";
-import { CheckIcon, ChevronDownIcon } from "./lucide-icons";
+import { CheckIcon, ChevronDownIcon, FolderPlusIcon, PlusIcon } from "./lucide-icons";
+import { AddProjectDialog } from "./AddProjectDialog";
 import { useDraftStore } from "./draft-store";
 import {
   childrenOf,
@@ -26,16 +27,22 @@ import { SidebarDraftBlock, SlimRow, ThreadCard } from "./ThreadRow";
 import { useT3InboxStore } from "./use-t3-inbox-store";
 
 const ALL_PROJECTS = "__all__";
+const ADD_PROJECT_ITEM = "__add_project__";
+
+// Simple event bus so Command Palette "Add project (T3)" opens the sidebar's dialog.
+const addProjectListeners = new Set<() => void>();
+export function triggerOpenAddProjectDialog() {
+  for (const listener of addProjectListeners) listener();
+}
 
 /**
  * Exact 1-to-1 T3 Code Inbox Sidebar for Cloudroom:
- * - Project scope selector with live project icons/emojis/favicons
- * - Yellow unfinished new-thread draft cards at the top
- * - Pinned section
- * - Main Inbox (unread / done / input / failed / woke threads pop straight to the top!)
- * - Collapsible Working section (keeps active working thread visible when collapsed)
- * - Collapsible Snoozed section (soonest wake first)
- * - Collapsible Settled section at the very bottom (with pagination)
+ * - Sticky top: All Projects scope selector (with icons & "Add project…") + "+" button + unread pill
+ * - Flex middle (scrollable): Yellow multi-draft cards → Pinned → Inbox
+ * - Sticky bottom (always anchored above Archived/footer):
+ *     1. Working (collapsible)
+ *     2. Snoozed (collapsible)
+ *     3. Settled (collapsible, paginated)
  */
 export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListProps) {
   const { status, threads, projects } = useSidebarThreads();
@@ -51,6 +58,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const autoAdvanceOnPark = settingsValues?.autoAdvanceOnPark !== false;
   const autoSettleHours =
     typeof settingsValues?.autoSettleHours === "number" ? settingsValues.autoSettleHours : 72;
+  const autoSettleOnPrMerge = settingsValues?.autoSettleOnPrMerge !== false;
 
   const [scope, setScope] = useState<string>(ALL_PROJECTS);
   const [workingExpanded, setWorkingExpanded] = useState(true);
@@ -58,9 +66,18 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const [settledExpanded, setSettledExpanded] = useState(false);
   const [settledLimit, setSettledLimit] = useState(SETTLED_INITIAL_COUNT);
 
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [customSnoozeThreadId, setCustomSnoozeThreadId] = useState<string | null>(null);
   const [issueThreadId, setIssueThreadId] = useState<string | null>(null);
   const [iconProjectId, setIconProjectId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const open = () => setAddProjectOpen(true);
+    addProjectListeners.add(open);
+    return () => {
+      addProjectListeners.delete(open);
+    };
+  }, []);
 
   const projectsById = useMemo(
     () => new Map(projects.map((project) => [project.id, project])),
@@ -84,10 +101,16 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
         autoSettleHours,
         nowMs: store.nowMs,
       }),
-    [threads, store.lifecycleById, scopedProjectId, workingShelfEnabled, autoSettleHours, store.nowMs],
+    [
+      threads,
+      store.lifecycleById,
+      scopedProjectId,
+      workingShelfEnabled,
+      autoSettleHours,
+      store.nowMs,
+    ],
   );
 
-  // Build map of child/subagent threads per parent once per thread-list change.
   const childrenByParentId = useMemo(() => {
     const map = new Map<string, PluginSidebarThread[]>();
     for (const thread of threads) {
@@ -102,16 +125,14 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     return map;
   }, [threads]);
 
-  // Unfinished new-thread drafts shown in the yellow T3 draft block at the top.
+  // All parked independent new-thread drafts in scope, newest first.
   const visibleDrafts = useMemo(() => {
     const drafts = Object.values(draftState.newThreadDrafts).filter((draft) => {
-      // Show drafts whenever you've tabbed away from that compose screen, or when a draft already exists.
       if (scopedProjectId !== null && draft.projectId !== scopedProjectId) return false;
-      if (draftState.activeComposeKey === draft.id && activeThreadId === null) return false;
       return draft.text.trim().length > 0 || draft.attachmentCount > 0;
     });
     return drafts.sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [draftState.newThreadDrafts, draftState.activeComposeKey, scopedProjectId, activeThreadId]);
+  }, [draftState.newThreadDrafts, scopedProjectId]);
 
   const advanceIfActive = useCallback(
     (parkedThreadId: string) => {
@@ -143,7 +164,6 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     [store, advanceIfActive],
   );
 
-  // Even when Working / Snoozed / Settled is collapsed, keep the active route thread visible (T3 behavior).
   const renderedWorking = useMemo(() => {
     if (workingExpanded) return partitioned.working;
     const active = partitioned.working.find((t) => t.id === activeThreadId);
@@ -174,12 +194,10 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     };
   }, [settledExpanded, partitioned.settled, settledLimit, activeThreadId]);
 
-  const totalThreads =
-    partitioned.pinned.length +
-    partitioned.inbox.length +
-    partitioned.working.length +
-    partitioned.snoozed.length +
-    partitioned.settled.length;
+  const hasBottomShelves =
+    partitioned.working.length > 0 ||
+    partitioned.snoozed.length > 0 ||
+    partitioned.settled.length > 0;
 
   const customSnoozeThread = customSnoozeThreadId
     ? threads.find((t) => t.id === customSnoozeThreadId) ?? null
@@ -203,15 +221,20 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
         provider={providerById.get(thread.providerId) ?? null}
         isActive={thread.id === activeThreadId}
         isScopedToProject={scopedProjectId === thread.projectId}
+        isRegeneratingTitle={store.regeneratingTitleIds.has(thread.id)}
         showHostName={showHostName}
         showBranchInSubtitle={showBranchInSubtitle}
+        autoSettleOnPrMerge={autoSettleOnPrMerge}
         nowMs={store.nowMs}
         onNavigate={onNavigate}
         onSettle={() => handleSettle(thread.id)}
+        onAutoSettleOnPrMerge={() => store.settleOnPrMerge(thread.id)}
         onUnsettle={() => store.unsettle(thread.id)}
+        onSetAutoSettleDisabled={(disabled) => store.setAutoSettleDisabled(thread.id, disabled)}
         onSnooze={(until) => handleSnooze(thread.id, until)}
         onUnsnooze={() => store.unsnooze(thread.id)}
         onAcknowledgeWoke={(wokeAt) => store.acknowledgeWoke(thread.id, wokeAt)}
+        onRegenerateTitle={() => store.regenerateTitle(thread.id)}
         onRequestCustomSnooze={() => setCustomSnoozeThreadId(thread.id)}
         onRequestEditIssues={() => setIssueThreadId(thread.id)}
         onRequestEditProjectIcon={() => setIconProjectId(thread.projectId)}
@@ -223,15 +246,21 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {/* Top project scope picker + unread inbox pill */}
-      <div className="flex shrink-0 items-center gap-1.5 px-2 pb-1">
+    <div className="flex h-full min-h-full flex-1 flex-col">
+      {/* STICKY TOP: All Projects scope selector + T3 Add Project (+) button + unread badge */}
+      <div className="sticky top-0 z-10 flex shrink-0 items-center gap-1 bg-sidebar px-2 pb-1.5 pt-0.5">
         <ProjectScopeSelect
           value={scope}
           projects={projects}
           projectIconsById={store.projectIconsById}
           faviconsByProjectId={store.faviconsByProjectId}
-          onChange={setScope}
+          onChange={(next) => {
+            if (next === ADD_PROJECT_ITEM) {
+              setAddProjectOpen(true);
+              return;
+            }
+            setScope(next);
+          }}
         />
         {partitioned.unreadCount > 0 ? (
           <span
@@ -241,12 +270,22 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
             {partitioned.unreadCount}
           </span>
         ) : null}
+        <button
+          type="button"
+          aria-label="Add project"
+          title="Add project (T3)"
+          onClick={() => setAddProjectOpen(true)}
+          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <PlusIcon className="size-3.5" />
+        </button>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-3">
-        {/* Yellow Unfinished New Thread Drafts (always above threads!) */}
+      {/* SCROLLABLE MIDDLE: Yellow Multi-Drafts → Pinned → Inbox */}
+      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-2">
         <SidebarDraftBlock
           drafts={visibleDrafts}
+          activeDraftId={draftState.activeDraftId}
           projectsById={projectsById}
           projectIconsById={store.projectIconsById}
           faviconsByProjectId={store.faviconsByProjectId}
@@ -257,13 +296,14 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
           <p role="status" className="px-2 py-6 text-center text-xs text-muted-foreground">
             Could not load threads.
           </p>
-        ) : totalThreads === 0 && visibleDrafts.length === 0 ? (
+        ) : partitioned.pinned.length === 0 &&
+          partitioned.inbox.length === 0 &&
+          visibleDrafts.length === 0 ? (
           <p role="status" className="px-2 py-8 text-center text-xs text-muted-foreground">
-            Inbox zero — no active threads.
+            {hasBottomShelves ? "Inbox zero" : "No active threads."}
           </p>
         ) : (
           <>
-            {/* 1. Pinned */}
             {partitioned.pinned.length > 0 ? (
               <section aria-label="Pinned">
                 <StaticSectionHeader label="Pinned" />
@@ -271,42 +311,97 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
               </section>
             ) : null}
 
-            {/* 2. Inbox (Unread / Done / Attention / Open) */}
             {partitioned.inbox.length > 0 ? (
               <section aria-label="Inbox">
                 {partitioned.pinned.length > 0 ? <StaticSectionHeader label="Inbox" /> : null}
                 <ul className="flex flex-col">{partitioned.inbox.map(renderCard)}</ul>
               </section>
             ) : null}
+          </>
+        )}
+      </div>
 
-            {/* 3. Working (Collapsible section — expanded by default) */}
-            {partitioned.working.length > 0 ? (
-              <section aria-label="Working" className="mt-1.5">
-                <CollapsibleSectionHeader
-                  label="Working"
-                  count={partitioned.working.length}
-                  expanded={workingExpanded}
-                  onToggle={() => setWorkingExpanded((prev) => !prev)}
-                  accent="working"
-                />
-                {renderedWorking.length > 0 ? (
-                  <ul className="flex flex-col">{renderedWorking.map(renderCard)}</ul>
-                ) : null}
-              </section>
-            ) : null}
+      {/* STICKY BOTTOM: Working, Snoozed, and Settled anchored at the very bottom (above Archived) */}
+      {hasBottomShelves ? (
+        <div className="sticky bottom-0 z-10 mt-auto shrink-0 border-t border-sidebar-border/70 bg-sidebar px-1.5 py-1">
+          {/* Working (collapsible) */}
+          {partitioned.working.length > 0 ? (
+            <section aria-label="Working">
+              <CollapsibleSectionHeader
+                label="Working"
+                count={partitioned.working.length}
+                expanded={workingExpanded}
+                onToggle={() => setWorkingExpanded((prev) => !prev)}
+                accent="working"
+              />
+              {renderedWorking.length > 0 ? (
+                <ul className="flex max-h-56 flex-col overflow-y-auto pb-1">
+                  {renderedWorking.map(renderCard)}
+                </ul>
+              ) : null}
+            </section>
+          ) : null}
 
-            {/* 4. Snoozed (Collapsible section — collapsed by default, soonest wake first) */}
-            {partitioned.snoozed.length > 0 ? (
-              <section aria-label="Snoozed" className="mt-1.5">
-                <CollapsibleSectionHeader
-                  label="Snoozed"
-                  count={partitioned.snoozed.length}
-                  expanded={snoozedExpanded}
-                  onToggle={() => setSnoozedExpanded((prev) => !prev)}
-                />
-                {renderedSnoozed.length > 0 ? (
+          {/* Snoozed (collapsible) */}
+          {partitioned.snoozed.length > 0 ? (
+            <section aria-label="Snoozed">
+              <CollapsibleSectionHeader
+                label="Snoozed"
+                count={partitioned.snoozed.length}
+                expanded={snoozedExpanded}
+                onToggle={() => setSnoozedExpanded((prev) => !prev)}
+              />
+              {renderedSnoozed.length > 0 ? (
+                <ul className="flex max-h-48 flex-col gap-px overflow-y-auto pb-1">
+                  {renderedSnoozed.map((thread) => (
+                    <SlimRow
+                      key={thread.id}
+                      thread={thread}
+                      project={projectsById.get(thread.projectId) ?? null}
+                      projectIconConfig={store.projectIconsById.get(thread.projectId) ?? null}
+                      faviconDataUrl={store.faviconsByProjectId.get(thread.projectId) ?? null}
+                      record={store.lifecycleById.get(thread.id)}
+                      shelf="snoozed"
+                      isActive={thread.id === activeThreadId}
+                      isScopedToProject={scopedProjectId === thread.projectId}
+                      isRegeneratingTitle={store.regeneratingTitleIds.has(thread.id)}
+                      nowMs={store.nowMs}
+                      onNavigate={onNavigate}
+                      onRestore={() => store.unsnooze(thread.id)}
+                      onSettle={() => handleSettle(thread.id)}
+                      onSetAutoSettleDisabled={(disabled) =>
+                        store.setAutoSettleDisabled(thread.id, disabled)
+                      }
+                      onSnooze={(until) => handleSnooze(thread.id, until)}
+                      onRegenerateTitle={() => store.regenerateTitle(thread.id)}
+                      onRequestCustomSnooze={() => setCustomSnoozeThreadId(thread.id)}
+                      onRequestEditIssues={() => setIssueThreadId(thread.id)}
+                      onRequestEditProjectIcon={() => setIconProjectId(thread.projectId)}
+                      onToggleProjectScope={() =>
+                        setScope((prev) =>
+                          prev === thread.projectId ? ALL_PROJECTS : thread.projectId,
+                        )
+                      }
+                    />
+                  ))}
+                </ul>
+              ) : null}
+            </section>
+          ) : null}
+
+          {/* Settled (always at the very bottom, right above Archived) */}
+          {partitioned.settled.length > 0 ? (
+            <section aria-label="Settled">
+              <CollapsibleSectionHeader
+                label="Settled"
+                count={partitioned.settled.length}
+                expanded={settledExpanded}
+                onToggle={() => setSettledExpanded((prev) => !prev)}
+              />
+              {renderedSettled.length > 0 ? (
+                <div className="max-h-56 overflow-y-auto pb-1">
                   <ul className="flex flex-col gap-px">
-                    {renderedSnoozed.map((thread) => (
+                    {renderedSettled.map((thread) => (
                       <SlimRow
                         key={thread.id}
                         thread={thread}
@@ -314,14 +409,19 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
                         projectIconConfig={store.projectIconsById.get(thread.projectId) ?? null}
                         faviconDataUrl={store.faviconsByProjectId.get(thread.projectId) ?? null}
                         record={store.lifecycleById.get(thread.id)}
-                        shelf="snoozed"
+                        shelf="settled"
                         isActive={thread.id === activeThreadId}
                         isScopedToProject={scopedProjectId === thread.projectId}
+                        isRegeneratingTitle={store.regeneratingTitleIds.has(thread.id)}
                         nowMs={store.nowMs}
                         onNavigate={onNavigate}
-                        onRestore={() => store.unsnooze(thread.id)}
+                        onRestore={() => store.unsettle(thread.id)}
                         onSettle={() => handleSettle(thread.id)}
+                        onSetAutoSettleDisabled={(disabled) =>
+                          store.setAutoSettleDisabled(thread.id, disabled)
+                        }
                         onSnooze={(until) => handleSnooze(thread.id, until)}
+                        onRegenerateTitle={() => store.regenerateTitle(thread.id)}
                         onRequestCustomSnooze={() => setCustomSnoozeThreadId(thread.id)}
                         onRequestEditIssues={() => setIssueThreadId(thread.id)}
                         onRequestEditProjectIcon={() => setIconProjectId(thread.projectId)}
@@ -333,65 +433,36 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
                       />
                     ))}
                   </ul>
-                ) : null}
-              </section>
-            ) : null}
+                  {settledExpanded && hiddenSettledCount > 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => setSettledLimit((limit) => limit + SETTLED_PAGE_COUNT)}
+                      className="mt-1 w-full cursor-pointer rounded-md px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-sidebar-accent/60 hover:text-foreground"
+                    >
+                      Show {Math.min(hiddenSettledCount, SETTLED_PAGE_COUNT)} more (
+                      {hiddenSettledCount} older)
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </section>
+          ) : null}
+        </div>
+      ) : null}
 
-            {/* 5. Settled (Always at the very bottom — collapsed by default, paginated) */}
-            {partitioned.settled.length > 0 ? (
-              <section aria-label="Settled" className="mt-1.5">
-                <CollapsibleSectionHeader
-                  label="Settled"
-                  count={partitioned.settled.length}
-                  expanded={settledExpanded}
-                  onToggle={() => setSettledExpanded((prev) => !prev)}
-                />
-                {renderedSettled.length > 0 ? (
-                  <>
-                    <ul className="flex flex-col gap-px">
-                      {renderedSettled.map((thread) => (
-                        <SlimRow
-                          key={thread.id}
-                          thread={thread}
-                          project={projectsById.get(thread.projectId) ?? null}
-                          projectIconConfig={store.projectIconsById.get(thread.projectId) ?? null}
-                          faviconDataUrl={store.faviconsByProjectId.get(thread.projectId) ?? null}
-                          record={store.lifecycleById.get(thread.id)}
-                          shelf="settled"
-                          isActive={thread.id === activeThreadId}
-                          isScopedToProject={scopedProjectId === thread.projectId}
-                          nowMs={store.nowMs}
-                          onNavigate={onNavigate}
-                          onRestore={() => store.unsettle(thread.id)}
-                          onSettle={() => handleSettle(thread.id)}
-                          onSnooze={(until) => handleSnooze(thread.id, until)}
-                          onRequestCustomSnooze={() => setCustomSnoozeThreadId(thread.id)}
-                          onRequestEditIssues={() => setIssueThreadId(thread.id)}
-                          onRequestEditProjectIcon={() => setIconProjectId(thread.projectId)}
-                          onToggleProjectScope={() =>
-                            setScope((prev) =>
-                              prev === thread.projectId ? ALL_PROJECTS : thread.projectId,
-                            )
-                          }
-                        />
-                      ))}
-                    </ul>
-                    {settledExpanded && hiddenSettledCount > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => setSettledLimit((limit) => limit + SETTLED_PAGE_COUNT)}
-                        className="mt-1 w-full cursor-pointer rounded-md px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-sidebar-accent/60 hover:text-foreground"
-                      >
-                        Show {Math.min(hiddenSettledCount, SETTLED_PAGE_COUNT)} more ({hiddenSettledCount} older)
-                      </button>
-                    ) : null}
-                  </>
-                ) : null}
-              </section>
-            ) : null}
-          </>
-        )}
-      </div>
+      {/* T3 Add Project Dialog */}
+      {addProjectOpen ? (
+        <AddProjectDialog
+          open
+          hosts={store.hosts}
+          defaultProjectsRoot={store.defaultProjectsRoot}
+          onClose={() => setAddProjectOpen(false)}
+          onCreated={() => {
+            onNavigate();
+          }}
+          onSetProjectIcon={store.setProjectIcon}
+        />
+      ) : null}
 
       {/* Custom Snooze Dialog */}
       {customSnoozeThread ? (
@@ -469,10 +540,7 @@ function CollapsibleSectionHeader({
     >
       <span className="flex min-w-0 items-center gap-1.5 truncate">
         {accent === "working" ? (
-          <span
-            aria-hidden
-            className="size-1.5 shrink-0 animate-pulse rounded-full bg-sky-500"
-          />
+          <span aria-hidden className="size-1.5 shrink-0 animate-pulse rounded-full bg-sky-500" />
         ) : null}
         <span className="truncate">{label}</span>
       </span>
@@ -524,7 +592,7 @@ function ProjectScopeSelect({
         <SelectPrimitive.Content
           position="popper"
           sideOffset={4}
-          className="z-50 max-h-72 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+          className="z-50 max-h-80 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
         >
           <SelectPrimitive.Viewport>
             <ScopeItem value={ALL_PROJECTS}>All projects</ScopeItem>
@@ -541,6 +609,14 @@ function ProjectScopeSelect({
                 </span>
               </ScopeItem>
             ))}
+            <SelectPrimitive.Separator className="my-1 h-px bg-border" />
+            <SelectPrimitive.Item
+              value={ADD_PROJECT_ITEM}
+              className="relative flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-primary outline-none select-none focus:bg-accent focus:text-accent-foreground"
+            >
+              <FolderPlusIcon className="size-3.5 shrink-0" />
+              <SelectPrimitive.ItemText>Add project…</SelectPrimitive.ItemText>
+            </SelectPrimitive.Item>
           </SelectPrimitive.Viewport>
         </SelectPrimitive.Content>
       </SelectPrimitive.Portal>

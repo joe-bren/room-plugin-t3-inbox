@@ -3,18 +3,18 @@ import { definePluginApp } from "@cloudroom-dev/plugin-sdk/app";
 import { DraftObserverBanner } from "./src/DraftObserver";
 import { ChildThreadsChip, ParentThreadChip } from "./src/HeaderChips";
 import { ProjectIconsSettingsSection } from "./src/SettingsSection";
-import { T3InboxSidebar } from "./src/T3InboxSidebar";
+import { T3InboxSidebar, triggerOpenAddProjectDialog } from "./src/T3InboxSidebar";
 
 export default definePluginApp((app) => {
   app.slots.experimental_threadList({
     id: "t3-inbox",
     title: "T3 Inbox",
     description:
-      "T3 Code inbox sidebar: project icons/emojis, yellow draft cards, collapsible Working shelf, Snooze popup & menu, PRs/issues, subagents, Local/Cloud badges, and Settled at the bottom.",
+      "T3 Code inbox sidebar: project icons/emojis, multi-draft yellow cards, sticky Working/Snoozed/Settled bottom shelves, PR-merge auto-settle, full T3 right-click menu, and T3 project creation.",
     component: T3InboxSidebar,
   });
 
-  // Invisible composer observer capturing unfinished new-thread drafts & thread previews.
+  // Invisible composer observer capturing multiple independent unfinished new-thread drafts.
   app.composer.customize({
     id: "t3-draft-tracker",
     scopes: ["new-thread", "thread"],
@@ -25,6 +25,15 @@ export default definePluginApp((app) => {
         component: DraftObserverBanner,
       },
     ],
+  });
+
+  // Command palette entry for T3-style Add Project flow.
+  app.commands.register({
+    id: "add-project",
+    title: "Add project (T3)",
+    run: () => {
+      triggerOpenAddProjectDialog();
+    },
   });
 
   // Parent & subagent/child thread navigation chips in the thread header.

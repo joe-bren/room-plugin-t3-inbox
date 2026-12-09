@@ -1,7 +1,13 @@
 // room-plugin-t3-inbox backend entry — SQLite-backed T3 Code inbox state,
-// snooze/settle/working lifecycle, custom project icons + auto-detected favicons,
-// attached issues, and host local/cloud metadata.
+// snooze/settle/working lifecycle, PR-merge auto-settle, AI title regeneration,
+// custom project icons + auto-detected favicons, attached issues, host metadata,
+// and T3-style project creation (new repo, local folder, Git URL / GitHub clone).
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
 import {
@@ -14,6 +20,8 @@ import {
   type ThreadIssueRecord,
   type ThreadLifecycleRecord,
 } from "./src/shared";
+
+const execFileAsync = promisify(execFile);
 
 const migrations = [
   `CREATE TABLE IF NOT EXISTS thread_lifecycle (
@@ -97,6 +105,16 @@ const projectFaviconSchema = z.object({
   dataUrl: z.string().nullable(),
 });
 
+const githubRepoSchema = z.object({
+  nameWithOwner: z.string(),
+  name: z.string(),
+  description: z.string().nullable(),
+  url: z.string(),
+  sshUrl: z.string().nullable(),
+  isPrivate: z.boolean(),
+  updatedAt: z.string().nullable(),
+});
+
 const threadIdInput = z.object({ threadId: z.string().trim().min(1) }).strict();
 
 export const t3InboxRpcContract = defineRpcContract({
@@ -108,11 +126,16 @@ export const t3InboxRpcContract = defineRpcContract({
       threadIssues: z.array(threadIssueSchema),
       hosts: z.array(hostSummarySchema),
       projectFavicons: z.array(projectFaviconSchema),
+      defaultProjectsRoot: z.string(),
     }),
   },
   settle: {
     input: threadIdInput,
     output: z.object({ ok: z.boolean() }),
+  },
+  settleOnPrMerge: {
+    input: threadIdInput,
+    output: z.object({ settled: z.boolean() }),
   },
   settleOlder: {
     input: z.object({ hours: z.number().positive() }).strict(),
@@ -120,6 +143,15 @@ export const t3InboxRpcContract = defineRpcContract({
   },
   unsettle: {
     input: threadIdInput,
+    output: z.object({ ok: z.boolean() }),
+  },
+  setAutoSettleDisabled: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        disabled: z.boolean(),
+      })
+      .strict(),
     output: z.object({ ok: z.boolean() }),
   },
   snooze: {
@@ -143,6 +175,10 @@ export const t3InboxRpcContract = defineRpcContract({
       })
       .strict(),
     output: z.object({ ok: z.boolean() }),
+  },
+  regenerateTitle: {
+    input: threadIdInput,
+    output: z.object({ title: z.string() }),
   },
   setProjectIcon: {
     input: z
@@ -188,6 +224,46 @@ export const t3InboxRpcContract = defineRpcContract({
   refreshFavicons: {
     input: z.null(),
     output: z.object({ projectFavicons: z.array(projectFaviconSchema) }),
+  },
+  listGithubRepos: {
+    input: z.object({ query: z.string().max(120).optional() }).strict(),
+    output: z.object({
+      available: z.boolean(),
+      repos: z.array(githubRepoSchema),
+      error: z.string().nullable(),
+    }),
+  },
+  createNewProject: {
+    input: z
+      .object({
+        hostId: z.string().trim().min(1),
+        name: z.string().trim().min(1).max(120),
+        parentDir: z.string().trim().min(1).max(500),
+        initGit: z.boolean().default(true),
+        createGithubRepo: z.boolean().default(false),
+        githubVisibility: z.enum(["private", "public"]).default("private"),
+      })
+      .strict(),
+    output: z.object({
+      projectId: z.string(),
+      name: z.string(),
+      path: z.string(),
+    }),
+  },
+  cloneProject: {
+    input: z
+      .object({
+        hostId: z.string().trim().min(1),
+        repoUrl: z.string().trim().min(1).max(500),
+        destinationPath: z.string().trim().min(1).max(500),
+        projectName: z.string().trim().max(120).optional(),
+      })
+      .strict(),
+    output: z.object({
+      projectId: z.string(),
+      name: z.string(),
+      path: z.string(),
+    }),
   },
 });
 
@@ -242,7 +318,6 @@ const FAVICON_CANDIDATE_PATHS = [
   "apps/web/public/favicon.svg",
   "apps/web/public/favicon.png",
   "apps/web/public/favicon.ico",
-  "apps/web/index.html",
 ];
 
 const MAX_FAVICON_BYTES = 64 * 1024;
@@ -267,11 +342,85 @@ function isSafeSvg(raw: string): boolean {
   return true;
 }
 
+function resolveDefaultProjectsRoot(configured: string | undefined): string {
+  const trimmed = configured?.trim();
+  if (trimmed) {
+    return trimmed.startsWith("~/") ? join(homedir(), trimmed.slice(2)) : trimmed;
+  }
+  const candidates = ["Repositories", "Repos", "Projects", "Developer", "code", "src"];
+  for (const name of candidates) {
+    const candidate = join(homedir(), name);
+    if (existsSync(candidate)) return candidate;
+  }
+  return join(homedir(), "Repositories");
+}
+
+function normalizeGitCloneUrl(raw: string): string {
+  const trimmed = raw.trim();
+  // Shorthand `owner/repo` → GitHub HTTPS URL.
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(trimmed)) {
+    return `https://github.com/${trimmed}.git`;
+  }
+  return trimmed;
+}
+
+function deriveRepoNameFromUrl(rawUrl: string): string {
+  const cleaned = rawUrl.trim().replace(/\/+$/u, "").replace(/\.git$/iu, "");
+  const lastSegment = cleaned.split(/[/:]/u).filter(Boolean).pop();
+  return lastSegment || "project";
+}
+
+function sanitizeFolderName(name: string): string {
+  return name
+    .trim()
+    .replace(/[\\/]+/gu, "-")
+    .replace(/^\.+/u, "")
+    .trim();
+}
+
+function extractTimelineExcerpt(timeline: unknown): string {
+  if (!timeline || typeof timeline !== "object") return "";
+  const items =
+    "items" in timeline && Array.isArray((timeline as { items?: unknown[] }).items)
+      ? (timeline as { items: unknown[] }).items
+      : Array.isArray(timeline)
+        ? timeline
+        : [];
+  const snippets: string[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const kind = typeof rec.kind === "string" ? rec.kind : typeof rec.type === "string" ? rec.type : "";
+    const role = typeof rec.role === "string" ? rec.role : kind;
+    const text =
+      typeof rec.text === "string"
+        ? rec.text
+        : typeof rec.content === "string"
+          ? rec.content
+          : Array.isArray(rec.content)
+            ? rec.content
+                .map((part) =>
+                  part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+                    ? (part as { text: string }).text
+                    : "",
+                )
+                .filter(Boolean)
+                .join(" ")
+            : "";
+    if (!text.trim()) continue;
+    if (role.includes("user") || role.includes("assistant") || kind.includes("message")) {
+      snippets.push(`${role || "msg"}: ${text.trim().slice(0, 400)}`);
+    }
+    if (snippets.length >= 6) break;
+  }
+  return snippets.join("\n").slice(0, 2200);
+}
+
 export default async function plugin(room: RoomPluginApi) {
   const db = room.storage.database();
   room.storage.migrate(db, migrations);
 
-  room.settings.define({
+  const settings = room.settings.define({
     workingShelfEnabled: {
       type: "boolean",
       label: "Collapsible Working section",
@@ -297,6 +446,16 @@ export default async function plugin(room: RoomPluginApi) {
       label: "Auto-settle inactive threads after hours (0 = off)",
       experimental_schema: z.number().min(0).max(8760),
       default: 72,
+    },
+    autoSettleOnPrMerge: {
+      type: "boolean",
+      label: "Auto-settle threads when their PR is merged",
+      default: true,
+    },
+    defaultProjectsRoot: {
+      type: "string",
+      label: "Default folder for new & cloned projects",
+      default: "",
     },
   });
 
@@ -463,7 +622,6 @@ export default async function plugin(room: RoomPluginApi) {
           continue;
         }
         const existing = existingById.get(thread.id);
-        // Leave actively snoozed or already settled threads alone.
         if (existing?.snoozedUntil !== null && existing !== undefined && existing.snoozedUntil > now) {
           continue;
         }
@@ -549,17 +707,14 @@ export default async function plugin(room: RoomPluginApi) {
     }
   };
 
-  // In-memory favicon cache so sidebar renders stay instant.
   const faviconCache = new Map<string, { dataUrl: string | null; checkedAt: number }>();
   let faviconScanInFlight: Promise<ProjectFaviconInfo[]> | null = null;
 
   const probeProjectFavicon = async (
-    projectId: string,
     hostId: string,
     rootPath: string,
   ): Promise<string | null> => {
     for (const rel of FAVICON_CANDIDATE_PATHS) {
-      if (rel.endsWith(".html")) continue;
       const mime = mimeTypeForPath(rel);
       if (!mime) continue;
       const fullPath = `${rootPath.replace(/\/+$/u, "")}/${rel}`;
@@ -579,7 +734,7 @@ export default async function plugin(room: RoomPluginApi) {
           return `data:${mime};base64,${b64}`;
         }
       } catch {
-        // Candidate file does not exist or host unavailable; try next path.
+        // Try next candidate.
       }
     }
     return null;
@@ -608,11 +763,7 @@ export default async function plugin(room: RoomPluginApi) {
               results.push({ projectId: project.id, dataUrl: null });
               return;
             }
-            const dataUrl = await probeProjectFavicon(
-              project.id,
-              defaultSource.hostId,
-              defaultSource.path,
-            );
+            const dataUrl = await probeProjectFavicon(defaultSource.hostId, defaultSource.path);
             faviconCache.set(project.id, { dataUrl, checkedAt: now });
             results.push({ projectId: project.id, dataUrl });
           }),
@@ -639,13 +790,18 @@ export default async function plugin(room: RoomPluginApi) {
 
   room.rpc.register(t3InboxRpcContract, {
     async bootstrap() {
-      const [hosts, projectFavicons] = await Promise.all([readHosts(), scanProjectFavicons(false)]);
+      const [hosts, projectFavicons, currentSettings] = await Promise.all([
+        readHosts(),
+        scanProjectFavicons(false),
+        settings.get(),
+      ]);
       return {
         lifecycle: readAllLifecycle(),
         projectIcons: readAllProjectIcons(),
         threadIssues: readAllIssues(),
         hosts,
         projectFavicons,
+        defaultProjectsRoot: resolveDefaultProjectsRoot(currentSettings.defaultProjectsRoot),
       };
     },
 
@@ -664,6 +820,25 @@ export default async function plugin(room: RoomPluginApi) {
       return { ok: true };
     },
 
+    async settleOnPrMerge({ threadId }) {
+      const existing = readLifecycleRow(threadId);
+      if (existing?.autoSettleDisabled || existing?.settledAt !== null) {
+        return { settled: false };
+      }
+      upsertLifecycle(
+        threadId,
+        {
+          settledAt: Date.now(),
+          snoozedUntil: null,
+          snoozedAt: null,
+          wokeAcknowledgedAt: null,
+          autoSettleDisabled: false,
+        },
+        "pr-merged-settle",
+      );
+      return { settled: true };
+    },
+
     async settleOlder({ hours }) {
       const settledCount = await settleOlderThan(hours);
       return { settledCount };
@@ -677,6 +852,18 @@ export default async function plugin(room: RoomPluginApi) {
           autoSettleDisabled: true,
         },
         "unsettle",
+      );
+      return { ok: true };
+    },
+
+    async setAutoSettleDisabled({ threadId, disabled }) {
+      upsertLifecycle(
+        threadId,
+        {
+          autoSettleDisabled: disabled,
+          ...(disabled ? { settledAt: null } : {}),
+        },
+        "auto-settle-pref",
       );
       return { ok: true };
     },
@@ -717,6 +904,64 @@ export default async function plugin(room: RoomPluginApi) {
         "acknowledge-woke",
       );
       return { ok: true };
+    },
+
+    async regenerateTitle({ threadId }) {
+      const [thread, timeline] = await Promise.all([
+        room.sdk.threads.get({ threadId }),
+        room.sdk.threads.timeline({ threadId }).catch(() => null),
+      ]);
+      const excerpt = extractTimelineExcerpt(timeline);
+      const fallbackContext = thread.title ?? thread.titleFallback ?? "Coding task";
+
+      let generatedTitle = "";
+      try {
+        const result = await room.experimental_aiServices.complete({
+          prompt: [
+            "Write a short, clear, specific sidebar title (3 to 7 words, sentence case, no trailing period, no quotes) for this coding conversation.",
+            `Current title: ${fallbackContext}`,
+            excerpt ? `Conversation excerpt:\n${excerpt}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n"),
+          outputSchema: {
+            type: "object",
+            properties: {
+              title: {
+                type: "string",
+                description: "Concise 3 to 7 word title in sentence case without quotes.",
+              },
+            },
+            required: ["title"],
+            additionalProperties: false,
+          },
+          timeoutMs: 25_000,
+        });
+        if (typeof result.title === "string") {
+          generatedTitle = result.title
+            .trim()
+            .replace(/^["'`]+|["'`]+$/gu, "")
+            .replace(/\.+$/u, "")
+            .slice(0, 90);
+        }
+      } catch (err) {
+        room.log.warn(
+          `AI title generation failed for ${threadId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      if (!generatedTitle) {
+        // Fallback: derive clean title from first user message or fallback.
+        const firstLine = (excerpt.split("\n")[0] ?? fallbackContext)
+          .replace(/^(user|assistant|msg):\s*/iu, "")
+          .trim()
+          .slice(0, 64);
+        generatedTitle = firstLine || "Untitled thread";
+      }
+
+      await room.sdk.threads.update({ threadId, title: generatedTitle });
+      publish("title-regenerated", threadId);
+      return { title: generatedTitle };
     },
 
     async setProjectIcon({ projectId, kind, value, color }) {
@@ -786,6 +1031,147 @@ export default async function plugin(room: RoomPluginApi) {
       publish("favicons");
       return { projectFavicons };
     },
+
+    async listGithubRepos({ query }) {
+      try {
+        const { stdout } = await execFileAsync(
+          "gh",
+          [
+            "repo",
+            "list",
+            "--limit",
+            "60",
+            "--json",
+            "nameWithOwner,name,description,url,sshUrl,isPrivate,updatedAt",
+          ],
+          { timeout: 12_000, maxBuffer: 4 * 1024 * 1024 },
+        );
+        const parsed = JSON.parse(stdout) as Array<{
+          nameWithOwner?: string;
+          name?: string;
+          description?: string | null;
+          url?: string;
+          sshUrl?: string | null;
+          isPrivate?: boolean;
+          updatedAt?: string | null;
+        }>;
+        const q = (query ?? "").trim().toLowerCase();
+        const repos = parsed
+          .filter((r) => typeof r.nameWithOwner === "string" && typeof r.url === "string")
+          .map((r) => ({
+            nameWithOwner: r.nameWithOwner!,
+            name: r.name ?? r.nameWithOwner!.split("/").pop() ?? r.nameWithOwner!,
+            description: r.description ?? null,
+            url: r.url!,
+            sshUrl: r.sshUrl ?? null,
+            isPrivate: r.isPrivate === true,
+            updatedAt: r.updatedAt ?? null,
+          }))
+          .filter(
+            (r) =>
+              !q ||
+              r.nameWithOwner.toLowerCase().includes(q) ||
+              (r.description ?? "").toLowerCase().includes(q),
+          );
+        return { available: true, repos, error: null };
+      } catch (err) {
+        return {
+          available: false,
+          repos: [],
+          error: err instanceof Error ? err.message : "GitHub CLI (gh) unavailable",
+        };
+      }
+    },
+
+    async createNewProject({ hostId, name, parentDir, initGit, createGithubRepo, githubVisibility }) {
+      const folderName = sanitizeFolderName(name);
+      if (!folderName) {
+        throw new Error("Project name must contain at least one valid folder character.");
+      }
+      const expandedParent = parentDir.startsWith("~/")
+        ? join(homedir(), parentDir.slice(2))
+        : parentDir;
+      const targetPath = resolve(expandedParent, folderName);
+
+      if (existsSync(targetPath)) {
+        throw new Error(`Folder already exists: ${targetPath}`);
+      }
+
+      // Create directory via SDK (works across remote hosts too) with local fallback.
+      try {
+        await room.sdk.files.mkdir({ hostId, path: targetPath, recursive: true });
+      } catch {
+        mkdirSync(targetPath, { recursive: true });
+      }
+
+      if (initGit) {
+        await execFileAsync("git", ["init", "-b", "main"], { cwd: targetPath, timeout: 15_000 });
+        if (createGithubRepo) {
+          await execFileAsync(
+            "gh",
+            [
+              "repo",
+              "create",
+              folderName,
+              githubVisibility === "public" ? "--public" : "--private",
+              "--source=.",
+              "--remote=origin",
+            ],
+            { cwd: targetPath, timeout: 25_000 },
+          );
+        }
+      }
+
+      const created = await room.sdk.projects.create({
+        name: name.trim(),
+        source: {
+          type: "local_path",
+          hostId,
+          path: targetPath,
+        },
+      });
+
+      publish("project-created");
+      return {
+        projectId: created.id,
+        name: created.name,
+        path: targetPath,
+      };
+    },
+
+    async cloneProject({ hostId, repoUrl, destinationPath, projectName }) {
+      const cloneUrl = normalizeGitCloneUrl(repoUrl);
+      const expandedDest = destinationPath.startsWith("~/")
+        ? join(homedir(), destinationPath.slice(2))
+        : destinationPath;
+      const targetPath = resolve(expandedDest);
+
+      if (existsSync(targetPath)) {
+        throw new Error(`Destination already exists: ${targetPath}`);
+      }
+
+      await execFileAsync("git", ["clone", cloneUrl, targetPath], {
+        timeout: 120_000,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+
+      const finalName = projectName?.trim() || basename(targetPath) || deriveRepoNameFromUrl(cloneUrl);
+      const created = await room.sdk.projects.create({
+        name: finalName,
+        source: {
+          type: "local_path",
+          hostId,
+          path: targetPath,
+        },
+      });
+
+      publish("project-created");
+      return {
+        projectId: created.id,
+        name: created.name,
+        path: targetPath,
+      };
+    },
   });
 
   // Track active working timers, completion pop-up timestamps, and early snooze wakes.
@@ -816,7 +1202,8 @@ export default async function plugin(room: RoomPluginApi) {
   room.events.on("thread.failed", ({ thread }) => {
     const existing = readLifecycleRow(thread.id);
     const now = Date.now();
-    const wasSnoozed = existing?.snoozedUntil !== null && existing !== null && existing.snoozedUntil > now;
+    const wasSnoozed =
+      existing?.snoozedUntil !== null && existing !== null && existing.snoozedUntil > now;
     upsertLifecycle(
       thread.id,
       {
@@ -832,7 +1219,6 @@ export default async function plugin(room: RoomPluginApi) {
     const existing = readLifecycleRow(thread.id);
     const now = Date.now();
     if (existing?.snoozedUntil !== null && existing !== null && existing.snoozedUntil > now) {
-      // A pending approval or question wakes a snoozed thread early, matching T3 Code.
       upsertLifecycle(
         thread.id,
         {
@@ -850,7 +1236,6 @@ export default async function plugin(room: RoomPluginApi) {
     publish("thread-deleted", thread.id);
   });
 
-  // CLI commands for quick triage from terminal or agents.
   const help = [
     "Usage:",
     "  room-cli t3-inbox status [--json]",

@@ -1,0 +1,844 @@
+// room-plugin-t3-inbox backend entry — SQLite-backed T3 Code inbox state,
+// snooze/settle/working lifecycle, custom project icons + auto-detected favicons,
+// attached issues, and host local/cloud metadata.
+import { randomUUID } from "node:crypto";
+import { defineRpcContract, type RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
+import { z } from "zod";
+import {
+  classifyHostMachine,
+  PROJECT_ICON_COLOR_VALUES,
+  T3_INBOX_CHANNEL,
+  type HostSummary,
+  type ProjectFaviconInfo,
+  type ProjectIconConfig,
+  type ThreadIssueRecord,
+  type ThreadLifecycleRecord,
+} from "./src/shared";
+
+const migrations = [
+  `CREATE TABLE IF NOT EXISTS thread_lifecycle (
+     thread_id            TEXT PRIMARY KEY,
+     settled_at           INTEGER,
+     snoozed_until        INTEGER,
+     snoozed_at           INTEGER,
+     woke_acknowledged_at INTEGER,
+     working_started_at   INTEGER,
+     last_completed_at    INTEGER
+   )`,
+  `CREATE TABLE IF NOT EXISTS project_icons (
+     project_id TEXT PRIMARY KEY,
+     kind       TEXT NOT NULL,
+     value      TEXT NOT NULL,
+     color      TEXT,
+     updated_at INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS thread_issues (
+     id         TEXT PRIMARY KEY,
+     thread_id  TEXT NOT NULL,
+     issue_key  TEXT NOT NULL,
+     title      TEXT NOT NULL,
+     url        TEXT,
+     state      TEXT NOT NULL DEFAULT 'open',
+     tracker    TEXT NOT NULL DEFAULT 'github',
+     created_at INTEGER NOT NULL
+   )`,
+  `CREATE INDEX IF NOT EXISTS idx_thread_issues_thread_id ON thread_issues (thread_id)`,
+];
+
+const colorSchema = z.enum(PROJECT_ICON_COLOR_VALUES);
+const iconKindSchema = z.enum(["auto", "emoji", "icon", "monogram"]);
+const issueStateSchema = z.enum(["open", "in_progress", "done", "closed"]);
+const issueTrackerSchema = z.enum(["github", "linear", "jira", "custom"]);
+
+const lifecycleRowSchema = z.object({
+  threadId: z.string(),
+  settledAt: z.number().nullable(),
+  snoozedUntil: z.number().nullable(),
+  snoozedAt: z.number().nullable(),
+  wokeAcknowledgedAt: z.number().nullable(),
+  workingStartedAt: z.number().nullable(),
+  lastCompletedAt: z.number().nullable(),
+});
+
+const projectIconSchema = z.object({
+  projectId: z.string(),
+  kind: iconKindSchema,
+  value: z.string(),
+  color: colorSchema.nullable(),
+  updatedAt: z.number(),
+});
+
+const threadIssueSchema = z.object({
+  id: z.string(),
+  threadId: z.string(),
+  issueKey: z.string(),
+  title: z.string(),
+  url: z.string().nullable(),
+  state: issueStateSchema,
+  tracker: issueTrackerSchema,
+  source: z.enum(["manual", "detected"]),
+  createdAt: z.number(),
+});
+
+const hostSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  kind: z.enum(["laptop", "desktop", "cloud", "server", "linux"]),
+  isCloud: z.boolean(),
+  isLocal: z.boolean(),
+  status: z.enum(["connected", "disconnected"]),
+  platform: z.string().nullable(),
+});
+
+const projectFaviconSchema = z.object({
+  projectId: z.string(),
+  dataUrl: z.string().nullable(),
+});
+
+const threadIdInput = z.object({ threadId: z.string().trim().min(1) }).strict();
+
+export const t3InboxRpcContract = defineRpcContract({
+  bootstrap: {
+    input: z.null(),
+    output: z.object({
+      lifecycle: z.array(lifecycleRowSchema),
+      projectIcons: z.array(projectIconSchema),
+      threadIssues: z.array(threadIssueSchema),
+      hosts: z.array(hostSummarySchema),
+      projectFavicons: z.array(projectFaviconSchema),
+    }),
+  },
+  settle: {
+    input: threadIdInput,
+    output: z.object({ ok: z.boolean() }),
+  },
+  unsettle: {
+    input: threadIdInput,
+    output: z.object({ ok: z.boolean() }),
+  },
+  snooze: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        snoozedUntil: z.number().int().positive(),
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  unsnooze: {
+    input: threadIdInput,
+    output: z.object({ ok: z.boolean() }),
+  },
+  acknowledgeWoke: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        acknowledgedAt: z.number().int().positive().optional(),
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  setProjectIcon: {
+    input: z
+      .object({
+        projectId: z.string().trim().min(1),
+        kind: iconKindSchema,
+        value: z.string().max(64),
+        color: colorSchema.nullable(),
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  clearProjectIcon: {
+    input: z.object({ projectId: z.string().trim().min(1) }).strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  attachIssue: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1),
+        issueKey: z.string().trim().min(1).max(40),
+        title: z.string().trim().min(1).max(200),
+        url: z.string().trim().max(500).nullable().optional(),
+        state: issueStateSchema.optional(),
+        tracker: issueTrackerSchema.optional(),
+      })
+      .strict(),
+    output: threadIssueSchema,
+  },
+  updateIssueState: {
+    input: z
+      .object({
+        id: z.string().trim().min(1),
+        state: issueStateSchema,
+      })
+      .strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  removeIssue: {
+    input: z.object({ id: z.string().trim().min(1) }).strict(),
+    output: z.object({ ok: z.boolean() }),
+  },
+  refreshFavicons: {
+    input: z.null(),
+    output: z.object({ projectFavicons: z.array(projectFaviconSchema) }),
+  },
+});
+
+interface LifecycleDbRow {
+  thread_id: string;
+  settled_at: number | null;
+  snoozed_until: number | null;
+  snoozed_at: number | null;
+  woke_acknowledged_at: number | null;
+  working_started_at: number | null;
+  last_completed_at: number | null;
+}
+
+interface ProjectIconDbRow {
+  project_id: string;
+  kind: string;
+  value: string;
+  color: string | null;
+  updated_at: number;
+}
+
+interface ThreadIssueDbRow {
+  id: string;
+  thread_id: string;
+  issue_key: string;
+  title: string;
+  url: string | null;
+  state: string;
+  tracker: string;
+  created_at: number;
+}
+
+const FAVICON_CANDIDATE_PATHS = [
+  "app/icon.svg",
+  "app/icon.png",
+  "app/favicon.ico",
+  "src/app/icon.svg",
+  "src/app/icon.png",
+  "src/app/favicon.ico",
+  "public/favicon.svg",
+  "public/favicon.png",
+  "public/icon.svg",
+  "public/icon.png",
+  "public/favicon.ico",
+  "favicon.svg",
+  "favicon.png",
+  "favicon.ico",
+  "assets/icon.svg",
+  "assets/icon.png",
+  "apps/web/app/icon.svg",
+  "apps/web/public/favicon.svg",
+  "apps/web/public/favicon.png",
+  "apps/web/public/favicon.ico",
+  "apps/web/index.html",
+];
+
+const MAX_FAVICON_BYTES = 64 * 1024;
+const FAVICON_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function mimeTypeForPath(relPath: string): string | null {
+  const lower = relPath.toLowerCase();
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".ico")) return "image/x-icon";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  return null;
+}
+
+function isSafeSvg(raw: string): boolean {
+  const lower = raw.toLowerCase();
+  if (!lower.includes("<svg")) return false;
+  if (lower.includes("<script") || lower.includes("javascript:") || /\bon[a-z]+\s*=/i.test(raw)) {
+    return false;
+  }
+  return true;
+}
+
+export default async function plugin(room: RoomPluginApi) {
+  const db = room.storage.database();
+  room.storage.migrate(db, migrations);
+
+  room.settings.define({
+    workingShelfEnabled: {
+      type: "boolean",
+      label: "Collapsible Working section",
+      default: true,
+    },
+    showHostName: {
+      type: "boolean",
+      label: "Show computer name beside Local / Cloud",
+      default: true,
+    },
+    showBranchInSubtitle: {
+      type: "boolean",
+      label: "Show git branch on card bottom line",
+      default: false,
+    },
+    autoAdvanceOnPark: {
+      type: "boolean",
+      label: "Open next inbox thread when settling or snoozing",
+      default: true,
+    },
+  });
+
+  const publish = (reason: string, threadId?: string) => {
+    room.realtime.publish(T3_INBOX_CHANNEL, {
+      reason,
+      threadId: threadId ?? null,
+      at: Date.now(),
+    });
+  };
+
+  const readLifecycleRow = (threadId: string): ThreadLifecycleRecord | null => {
+    const row = db
+      .prepare(
+        `SELECT thread_id, settled_at, snoozed_until, snoozed_at,
+                woke_acknowledged_at, working_started_at, last_completed_at
+           FROM thread_lifecycle
+          WHERE thread_id = ?`,
+      )
+      .get(threadId) as LifecycleDbRow | undefined;
+    if (!row) return null;
+    return {
+      threadId: row.thread_id,
+      settledAt: row.settled_at,
+      snoozedUntil: row.snoozed_until,
+      snoozedAt: row.snoozed_at,
+      wokeAcknowledgedAt: row.woke_acknowledged_at,
+      workingStartedAt: row.working_started_at,
+      lastCompletedAt: row.last_completed_at,
+    };
+  };
+
+  const readAllLifecycle = (): ThreadLifecycleRecord[] =>
+    (
+      db
+        .prepare(
+          `SELECT thread_id, settled_at, snoozed_until, snoozed_at,
+                  woke_acknowledged_at, working_started_at, last_completed_at
+             FROM thread_lifecycle`,
+        )
+        .all() as LifecycleDbRow[]
+    ).map((row) => ({
+      threadId: row.thread_id,
+      settledAt: row.settled_at,
+      snoozedUntil: row.snoozed_until,
+      snoozedAt: row.snoozed_at,
+      wokeAcknowledgedAt: row.woke_acknowledged_at,
+      workingStartedAt: row.working_started_at,
+      lastCompletedAt: row.last_completed_at,
+    }));
+
+  const upsertLifecycle = (
+    threadId: string,
+    patch: Partial<Omit<ThreadLifecycleRecord, "threadId">>,
+    reason: string,
+  ): void => {
+    const existing = readLifecycleRow(threadId) ?? {
+      threadId,
+      settledAt: null,
+      snoozedUntil: null,
+      snoozedAt: null,
+      wokeAcknowledgedAt: null,
+      workingStartedAt: null,
+      lastCompletedAt: null,
+    };
+    const next: ThreadLifecycleRecord = {
+      threadId,
+      settledAt: patch.settledAt !== undefined ? patch.settledAt : existing.settledAt,
+      snoozedUntil: patch.snoozedUntil !== undefined ? patch.snoozedUntil : existing.snoozedUntil,
+      snoozedAt: patch.snoozedAt !== undefined ? patch.snoozedAt : existing.snoozedAt,
+      wokeAcknowledgedAt:
+        patch.wokeAcknowledgedAt !== undefined
+          ? patch.wokeAcknowledgedAt
+          : existing.wokeAcknowledgedAt,
+      workingStartedAt:
+        patch.workingStartedAt !== undefined ? patch.workingStartedAt : existing.workingStartedAt,
+      lastCompletedAt:
+        patch.lastCompletedAt !== undefined ? patch.lastCompletedAt : existing.lastCompletedAt,
+    };
+
+    db.prepare(
+      `INSERT INTO thread_lifecycle
+         (thread_id, settled_at, snoozed_until, snoozed_at,
+          woke_acknowledged_at, working_started_at, last_completed_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(thread_id) DO UPDATE SET
+         settled_at = excluded.settled_at,
+         snoozed_until = excluded.snoozed_until,
+         snoozed_at = excluded.snoozed_at,
+         woke_acknowledged_at = excluded.woke_acknowledged_at,
+         working_started_at = excluded.working_started_at,
+         last_completed_at = excluded.last_completed_at`,
+    ).run(
+      next.threadId,
+      next.settledAt,
+      next.snoozedUntil,
+      next.snoozedAt,
+      next.wokeAcknowledgedAt,
+      next.workingStartedAt,
+      next.lastCompletedAt,
+    );
+    publish(reason, threadId);
+  };
+
+  const readAllProjectIcons = (): ProjectIconConfig[] =>
+    (
+      db
+        .prepare(`SELECT project_id, kind, value, color, updated_at FROM project_icons`)
+        .all() as ProjectIconDbRow[]
+    ).map((row) => ({
+      projectId: row.project_id,
+      kind: iconKindSchema.catch("auto").parse(row.kind),
+      value: row.value,
+      color: row.color ? colorSchema.catch("blue").parse(row.color) : null,
+      updatedAt: row.updated_at,
+    }));
+
+  const readAllIssues = (): ThreadIssueRecord[] =>
+    (
+      db
+        .prepare(
+          `SELECT id, thread_id, issue_key, title, url, state, tracker, created_at
+             FROM thread_issues
+            ORDER BY created_at ASC`,
+        )
+        .all() as ThreadIssueDbRow[]
+    ).map((row) => ({
+      id: row.id,
+      threadId: row.thread_id,
+      issueKey: row.issue_key,
+      title: row.title,
+      url: row.url,
+      state: issueStateSchema.catch("open").parse(row.state),
+      tracker: issueTrackerSchema.catch("github").parse(row.tracker),
+      source: "manual",
+      createdAt: row.created_at,
+    }));
+
+  const readHosts = async (): Promise<HostSummary[]> => {
+    try {
+      const hosts = await room.sdk.hosts.list();
+      return hosts.map((host) => {
+        const classified = classifyHostMachine({
+          id: host.id,
+          name: host.name,
+          type: host.type,
+          machineProviderId: host.machineProviderId,
+          platform: host.platform ?? null,
+        });
+        return {
+          id: host.id,
+          name: host.name,
+          kind: classified.kind,
+          isCloud: classified.isCloud,
+          isLocal: classified.isLocal,
+          status: host.status,
+          platform: host.platform ?? null,
+        };
+      });
+    } catch (err) {
+      room.log.warn(`Could not list hosts: ${err instanceof Error ? err.message : String(err)}`);
+      return [];
+    }
+  };
+
+  // In-memory favicon cache so sidebar renders stay instant.
+  const faviconCache = new Map<string, { dataUrl: string | null; checkedAt: number }>();
+  let faviconScanInFlight: Promise<ProjectFaviconInfo[]> | null = null;
+
+  const probeProjectFavicon = async (
+    projectId: string,
+    hostId: string,
+    rootPath: string,
+  ): Promise<string | null> => {
+    for (const rel of FAVICON_CANDIDATE_PATHS) {
+      if (rel.endsWith(".html")) continue;
+      const mime = mimeTypeForPath(rel);
+      if (!mime) continue;
+      const fullPath = `${rootPath.replace(/\/+$/u, "")}/${rel}`;
+      try {
+        const file = await room.sdk.files.read({ hostId, path: fullPath });
+        if (!file || file.sizeBytes <= 0 || file.sizeBytes > MAX_FAVICON_BYTES) continue;
+        if (file.contentEncoding === "base64") {
+          if (mime === "image/svg+xml") {
+            const decoded = Buffer.from(file.content, "base64").toString("utf8");
+            if (!isSafeSvg(decoded)) continue;
+          }
+          return `data:${mime};base64,${file.content}`;
+        }
+        if (mime === "image/svg+xml") {
+          if (!isSafeSvg(file.content)) continue;
+          const b64 = Buffer.from(file.content, "utf8").toString("base64");
+          return `data:${mime};base64,${b64}`;
+        }
+      } catch {
+        // Candidate file does not exist or host unavailable; try next path.
+      }
+    }
+    return null;
+  };
+
+  const scanProjectFavicons = async (force = false): Promise<ProjectFaviconInfo[]> => {
+    if (faviconScanInFlight && !force) return faviconScanInFlight;
+    const run = (async () => {
+      try {
+        const projects = await room.sdk.projects.list({ includePersonal: false });
+        const now = Date.now();
+        const results: ProjectFaviconInfo[] = [];
+
+        await Promise.all(
+          projects.map(async (project) => {
+            const cached = faviconCache.get(project.id);
+            if (!force && cached && now - cached.checkedAt < FAVICON_CACHE_TTL_MS) {
+              results.push({ projectId: project.id, dataUrl: cached.dataUrl });
+              return;
+            }
+            const defaultSource =
+              project.sources.find((s) => s.type === "local_path" && s.isDefault) ??
+              project.sources.find((s) => s.type === "local_path");
+            if (!defaultSource || defaultSource.type !== "local_path") {
+              faviconCache.set(project.id, { dataUrl: null, checkedAt: now });
+              results.push({ projectId: project.id, dataUrl: null });
+              return;
+            }
+            const dataUrl = await probeProjectFavicon(
+              project.id,
+              defaultSource.hostId,
+              defaultSource.path,
+            );
+            faviconCache.set(project.id, { dataUrl, checkedAt: now });
+            results.push({ projectId: project.id, dataUrl });
+          }),
+        );
+        return results;
+      } catch (err) {
+        room.log.warn(
+          `Favicon scan skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        return Array.from(faviconCache.entries()).map(([projectId, entry]) => ({
+          projectId,
+          dataUrl: entry.dataUrl,
+        }));
+      }
+    })();
+
+    faviconScanInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (faviconScanInFlight === run) faviconScanInFlight = null;
+    }
+  };
+
+  room.rpc.register(t3InboxRpcContract, {
+    async bootstrap() {
+      const [hosts, projectFavicons] = await Promise.all([readHosts(), scanProjectFavicons(false)]);
+      return {
+        lifecycle: readAllLifecycle(),
+        projectIcons: readAllProjectIcons(),
+        threadIssues: readAllIssues(),
+        hosts,
+        projectFavicons,
+      };
+    },
+
+    async settle({ threadId }) {
+      upsertLifecycle(
+        threadId,
+        {
+          settledAt: Date.now(),
+          snoozedUntil: null,
+          snoozedAt: null,
+          wokeAcknowledgedAt: null,
+        },
+        "settle",
+      );
+      return { ok: true };
+    },
+
+    async unsettle({ threadId }) {
+      upsertLifecycle(
+        threadId,
+        {
+          settledAt: null,
+        },
+        "unsettle",
+      );
+      return { ok: true };
+    },
+
+    async snooze({ threadId, snoozedUntil }) {
+      upsertLifecycle(
+        threadId,
+        {
+          settledAt: null,
+          snoozedUntil,
+          snoozedAt: Date.now(),
+          wokeAcknowledgedAt: null,
+        },
+        "snooze",
+      );
+      return { ok: true };
+    },
+
+    async unsnooze({ threadId }) {
+      upsertLifecycle(
+        threadId,
+        {
+          snoozedUntil: null,
+          snoozedAt: null,
+          wokeAcknowledgedAt: null,
+        },
+        "unsnooze",
+      );
+      return { ok: true };
+    },
+
+    async acknowledgeWoke({ threadId, acknowledgedAt }) {
+      upsertLifecycle(
+        threadId,
+        {
+          wokeAcknowledgedAt: acknowledgedAt ?? Date.now(),
+        },
+        "acknowledge-woke",
+      );
+      return { ok: true };
+    },
+
+    async setProjectIcon({ projectId, kind, value, color }) {
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO project_icons (project_id, kind, value, color, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           kind = excluded.kind,
+           value = excluded.value,
+           color = excluded.color,
+           updated_at = excluded.updated_at`,
+      ).run(projectId, kind, value, color, now);
+      publish("project-icon");
+      return { ok: true };
+    },
+
+    async clearProjectIcon({ projectId }) {
+      db.prepare(`DELETE FROM project_icons WHERE project_id = ?`).run(projectId);
+      publish("project-icon");
+      return { ok: true };
+    },
+
+    async attachIssue({ threadId, issueKey, title, url, state, tracker }) {
+      const record: ThreadIssueRecord = {
+        id: randomUUID().slice(0, 12),
+        threadId,
+        issueKey: issueKey.trim(),
+        title: title.trim(),
+        url: url?.trim() ? url.trim() : null,
+        state: state ?? "open",
+        tracker: tracker ?? (issueKey.startsWith("#") ? "github" : "linear"),
+        source: "manual",
+        createdAt: Date.now(),
+      };
+      db.prepare(
+        `INSERT INTO thread_issues (id, thread_id, issue_key, title, url, state, tracker, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        record.id,
+        record.threadId,
+        record.issueKey,
+        record.title,
+        record.url,
+        record.state,
+        record.tracker,
+        record.createdAt,
+      );
+      publish("issue", threadId);
+      return record;
+    },
+
+    async updateIssueState({ id, state }) {
+      db.prepare(`UPDATE thread_issues SET state = ? WHERE id = ?`).run(state, id);
+      publish("issue");
+      return { ok: true };
+    },
+
+    async removeIssue({ id }) {
+      db.prepare(`DELETE FROM thread_issues WHERE id = ?`).run(id);
+      publish("issue");
+      return { ok: true };
+    },
+
+    async refreshFavicons() {
+      const projectFavicons = await scanProjectFavicons(true);
+      publish("favicons");
+      return { projectFavicons };
+    },
+  });
+
+  // Track active working timers, completion pop-up timestamps, and early snooze wakes.
+  room.events.on("thread.active", ({ thread }) => {
+    const existing = readLifecycleRow(thread.id);
+    const now = Date.now();
+    upsertLifecycle(
+      thread.id,
+      {
+        settledAt: null,
+        workingStartedAt: existing?.workingStartedAt ?? now,
+      },
+      "thread-active",
+    );
+  });
+
+  room.events.on("thread.idle", ({ thread }) => {
+    upsertLifecycle(
+      thread.id,
+      {
+        workingStartedAt: null,
+        lastCompletedAt: Date.now(),
+      },
+      "thread-idle",
+    );
+  });
+
+  room.events.on("thread.failed", ({ thread }) => {
+    const existing = readLifecycleRow(thread.id);
+    const now = Date.now();
+    const wasSnoozed = existing?.snoozedUntil !== null && existing !== null && existing.snoozedUntil > now;
+    upsertLifecycle(
+      thread.id,
+      {
+        workingStartedAt: null,
+        lastCompletedAt: now,
+        ...(wasSnoozed ? { snoozedUntil: now, wokeAcknowledgedAt: null } : {}),
+      },
+      "thread-failed",
+    );
+  });
+
+  room.events.on("interaction.pending", ({ thread }) => {
+    const existing = readLifecycleRow(thread.id);
+    const now = Date.now();
+    if (existing?.snoozedUntil !== null && existing !== null && existing.snoozedUntil > now) {
+      // A pending approval or question wakes a snoozed thread early, matching T3 Code.
+      upsertLifecycle(
+        thread.id,
+        {
+          snoozedUntil: now,
+          wokeAcknowledgedAt: null,
+        },
+        "interaction-wake",
+      );
+    }
+  });
+
+  room.events.on("thread.deleted", ({ thread }) => {
+    db.prepare(`DELETE FROM thread_lifecycle WHERE thread_id = ?`).run(thread.id);
+    db.prepare(`DELETE FROM thread_issues WHERE thread_id = ?`).run(thread.id);
+    publish("thread-deleted", thread.id);
+  });
+
+  // CLI commands for quick triage from terminal or agents.
+  const help = [
+    "Usage:",
+    "  room-cli t3-inbox status [--json]",
+    "  room-cli t3-inbox settle <thread-id>",
+    "  room-cli t3-inbox unsettle <thread-id>",
+    "  room-cli t3-inbox snooze <thread-id> <minutes>",
+    "  room-cli t3-inbox wake <thread-id>",
+    "  room-cli t3-inbox icon <project-id> <emoji>",
+  ].join("\n");
+
+  room.cli.register({
+    name: "t3-inbox",
+    summary: "Manage T3 Inbox sidebar triage state (settle, snooze, project icons)",
+    commands: [
+      { name: "status", summary: "Show settled/snoozed counts", usage: "room-cli t3-inbox status [--json]" },
+      { name: "settle", summary: "Settle a thread", usage: "room-cli t3-inbox settle <thread-id>" },
+      { name: "unsettle", summary: "Return a settled thread to inbox", usage: "room-cli t3-inbox unsettle <thread-id>" },
+      { name: "snooze", summary: "Snooze a thread for N minutes", usage: "room-cli t3-inbox snooze <thread-id> <minutes>" },
+      { name: "wake", summary: "Wake a snoozed thread", usage: "room-cli t3-inbox wake <thread-id>" },
+      { name: "icon", summary: "Set an emoji icon for a project", usage: "room-cli t3-inbox icon <project-id> <emoji>" },
+    ],
+    async run(argv) {
+      const asJson = argv.includes("--json");
+      const [sub, ...rest] = argv.filter((arg) => arg !== "--json");
+      if (!sub || sub === "help" || sub === "--help") return { exitCode: 0, stdout: help };
+
+      if (sub === "status") {
+        const rows = readAllLifecycle();
+        const now = Date.now();
+        const settled = rows.filter((r) => r.settledAt !== null).length;
+        const snoozed = rows.filter((r) => r.snoozedUntil !== null && r.snoozedUntil > now).length;
+        const icons = readAllProjectIcons().length;
+        const issues = readAllIssues().length;
+        const payload = { settled, snoozed, projectIcons: icons, attachedIssues: issues };
+        return {
+          exitCode: 0,
+          stdout: asJson
+            ? JSON.stringify(payload)
+            : `Settled: ${settled}\nSnoozed: ${snoozed}\nCustom project icons: ${icons}\nAttached issues: ${issues}`,
+        };
+      }
+
+      if (sub === "settle" && rest[0]) {
+        upsertLifecycle(
+          rest[0],
+          { settledAt: Date.now(), snoozedUntil: null, snoozedAt: null, wokeAcknowledgedAt: null },
+          "cli-settle",
+        );
+        return { exitCode: 0, stdout: `Settled ${rest[0]}` };
+      }
+
+      if (sub === "unsettle" && rest[0]) {
+        upsertLifecycle(rest[0], { settledAt: null }, "cli-unsettle");
+        return { exitCode: 0, stdout: `Un-settled ${rest[0]}` };
+      }
+
+      if (sub === "snooze" && rest[0] && rest[1]) {
+        const minutes = Number(rest[1]);
+        if (!Number.isFinite(minutes) || minutes <= 0) {
+          return { exitCode: 1, stderr: "Minutes must be a positive number." };
+        }
+        const until = Date.now() + Math.round(minutes * 60_000);
+        upsertLifecycle(
+          rest[0],
+          { settledAt: null, snoozedUntil: until, snoozedAt: Date.now(), wokeAcknowledgedAt: null },
+          "cli-snooze",
+        );
+        return { exitCode: 0, stdout: `Snoozed ${rest[0]} for ${minutes}m` };
+      }
+
+      if (sub === "wake" && rest[0]) {
+        upsertLifecycle(
+          rest[0],
+          { snoozedUntil: null, snoozedAt: null, wokeAcknowledgedAt: null },
+          "cli-wake",
+        );
+        return { exitCode: 0, stdout: `Woke ${rest[0]}` };
+      }
+
+      if (sub === "icon" && rest[0] && rest[1]) {
+        db.prepare(
+          `INSERT INTO project_icons (project_id, kind, value, color, updated_at)
+           VALUES (?, 'emoji', ?, NULL, ?)
+           ON CONFLICT(project_id) DO UPDATE SET
+             kind = 'emoji', value = excluded.value, color = NULL, updated_at = excluded.updated_at`,
+        ).run(rest[0], rest[1], Date.now());
+        publish("project-icon");
+        return { exitCode: 0, stdout: `Set project ${rest[0]} icon to ${rest[1]}` };
+      }
+
+      return { exitCode: 1, stderr: help };
+    },
+  });
+
+  room.onDispose(() => {
+    faviconCache.clear();
+  });
+}

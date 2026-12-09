@@ -43,6 +43,7 @@ const migrations = [
      created_at INTEGER NOT NULL
    )`,
   `CREATE INDEX IF NOT EXISTS idx_thread_issues_thread_id ON thread_issues (thread_id)`,
+  `ALTER TABLE thread_lifecycle ADD COLUMN auto_settle_disabled INTEGER NOT NULL DEFAULT 0`,
 ];
 
 const colorSchema = z.enum(PROJECT_ICON_COLOR_VALUES);
@@ -58,6 +59,7 @@ const lifecycleRowSchema = z.object({
   wokeAcknowledgedAt: z.number().nullable(),
   workingStartedAt: z.number().nullable(),
   lastCompletedAt: z.number().nullable(),
+  autoSettleDisabled: z.boolean(),
 });
 
 const projectIconSchema = z.object({
@@ -111,6 +113,10 @@ export const t3InboxRpcContract = defineRpcContract({
   settle: {
     input: threadIdInput,
     output: z.object({ ok: z.boolean() }),
+  },
+  settleOlder: {
+    input: z.object({ hours: z.number().positive() }).strict(),
+    output: z.object({ settledCount: z.number().int().nonnegative() }),
   },
   unsettle: {
     input: threadIdInput,
@@ -193,6 +199,7 @@ interface LifecycleDbRow {
   woke_acknowledged_at: number | null;
   working_started_at: number | null;
   last_completed_at: number | null;
+  auto_settle_disabled: number;
 }
 
 interface ProjectIconDbRow {
@@ -285,6 +292,12 @@ export default async function plugin(room: RoomPluginApi) {
       label: "Open next inbox thread when settling or snoozing",
       default: true,
     },
+    autoSettleHours: {
+      type: "number",
+      label: "Auto-settle inactive threads after hours (0 = off)",
+      experimental_schema: z.number().min(0).max(8760),
+      default: 72,
+    },
   });
 
   const publish = (reason: string, threadId?: string) => {
@@ -299,7 +312,8 @@ export default async function plugin(room: RoomPluginApi) {
     const row = db
       .prepare(
         `SELECT thread_id, settled_at, snoozed_until, snoozed_at,
-                woke_acknowledged_at, working_started_at, last_completed_at
+                woke_acknowledged_at, working_started_at, last_completed_at,
+                auto_settle_disabled
            FROM thread_lifecycle
           WHERE thread_id = ?`,
       )
@@ -313,6 +327,7 @@ export default async function plugin(room: RoomPluginApi) {
       wokeAcknowledgedAt: row.woke_acknowledged_at,
       workingStartedAt: row.working_started_at,
       lastCompletedAt: row.last_completed_at,
+      autoSettleDisabled: row.auto_settle_disabled === 1,
     };
   };
 
@@ -321,7 +336,8 @@ export default async function plugin(room: RoomPluginApi) {
       db
         .prepare(
           `SELECT thread_id, settled_at, snoozed_until, snoozed_at,
-                  woke_acknowledged_at, working_started_at, last_completed_at
+                  woke_acknowledged_at, working_started_at, last_completed_at,
+                  auto_settle_disabled
              FROM thread_lifecycle`,
         )
         .all() as LifecycleDbRow[]
@@ -333,6 +349,7 @@ export default async function plugin(room: RoomPluginApi) {
       wokeAcknowledgedAt: row.woke_acknowledged_at,
       workingStartedAt: row.working_started_at,
       lastCompletedAt: row.last_completed_at,
+      autoSettleDisabled: row.auto_settle_disabled === 1,
     }));
 
   const upsertLifecycle = (
@@ -348,6 +365,7 @@ export default async function plugin(room: RoomPluginApi) {
       wokeAcknowledgedAt: null,
       workingStartedAt: null,
       lastCompletedAt: null,
+      autoSettleDisabled: false,
     };
     const next: ThreadLifecycleRecord = {
       threadId,
@@ -362,20 +380,26 @@ export default async function plugin(room: RoomPluginApi) {
         patch.workingStartedAt !== undefined ? patch.workingStartedAt : existing.workingStartedAt,
       lastCompletedAt:
         patch.lastCompletedAt !== undefined ? patch.lastCompletedAt : existing.lastCompletedAt,
+      autoSettleDisabled:
+        patch.autoSettleDisabled !== undefined
+          ? patch.autoSettleDisabled
+          : existing.autoSettleDisabled,
     };
 
     db.prepare(
       `INSERT INTO thread_lifecycle
          (thread_id, settled_at, snoozed_until, snoozed_at,
-          woke_acknowledged_at, working_started_at, last_completed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+          woke_acknowledged_at, working_started_at, last_completed_at,
+          auto_settle_disabled)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(thread_id) DO UPDATE SET
          settled_at = excluded.settled_at,
          snoozed_until = excluded.snoozed_until,
          snoozed_at = excluded.snoozed_at,
          woke_acknowledged_at = excluded.woke_acknowledged_at,
          working_started_at = excluded.working_started_at,
-         last_completed_at = excluded.last_completed_at`,
+         last_completed_at = excluded.last_completed_at,
+         auto_settle_disabled = excluded.auto_settle_disabled`,
     ).run(
       next.threadId,
       next.settledAt,
@@ -384,8 +408,84 @@ export default async function plugin(room: RoomPluginApi) {
       next.wokeAcknowledgedAt,
       next.workingStartedAt,
       next.lastCompletedAt,
+      next.autoSettleDisabled ? 1 : 0,
     );
     publish(reason, threadId);
+  };
+
+  const settleOlderThan = async (hours: number): Promise<number> => {
+    const now = Date.now();
+    const cutoff = now - Math.round(hours * 60 * 60 * 1000);
+    const allOpen: Array<{
+      id: string;
+      status: string;
+      pinnedAt: number | null;
+      archivedAt: number | null;
+      hasPendingInteraction: boolean;
+      createdAt: number;
+      latestAttentionAt: number;
+    }> = [];
+    const pageSize = 200;
+    let offset = 0;
+    while (true) {
+      const batch = await room.sdk.threads.list({
+        archived: false,
+        limit: pageSize,
+        offset,
+      });
+      allOpen.push(...batch);
+      if (batch.length < pageSize) break;
+      offset += pageSize;
+    }
+
+    const existingById = new Map(readAllLifecycle().map((r) => [r.threadId, r]));
+    const stmt = db.prepare(
+      `INSERT INTO thread_lifecycle
+         (thread_id, settled_at, snoozed_until, snoozed_at,
+          woke_acknowledged_at, working_started_at, last_completed_at,
+          auto_settle_disabled)
+       VALUES (?, ?, NULL, NULL, NULL, NULL, ?, 0)
+       ON CONFLICT(thread_id) DO UPDATE SET
+         settled_at = excluded.settled_at,
+         snoozed_until = NULL,
+         snoozed_at = NULL,
+         woke_acknowledged_at = NULL,
+         auto_settle_disabled = 0`,
+    );
+
+    let count = 0;
+    const tx = db.transaction(() => {
+      for (const thread of allOpen) {
+        if (thread.archivedAt !== null || thread.pinnedAt !== null || thread.hasPendingInteraction) {
+          continue;
+        }
+        if (thread.status === "active" || thread.status === "starting" || thread.status === "stopping") {
+          continue;
+        }
+        const existing = existingById.get(thread.id);
+        // Leave actively snoozed or already settled threads alone.
+        if (existing?.snoozedUntil !== null && existing !== undefined && existing.snoozedUntil > now) {
+          continue;
+        }
+        if (existing?.settledAt !== null && existing !== undefined) {
+          continue;
+        }
+        const lastMeaningfulAt = Math.max(
+          thread.createdAt,
+          thread.latestAttentionAt,
+          existing?.lastCompletedAt ?? 0,
+        );
+        if (lastMeaningfulAt < cutoff) {
+          stmt.run(thread.id, lastMeaningfulAt, existing?.lastCompletedAt ?? null);
+          count += 1;
+        }
+      }
+    });
+    tx();
+    if (count > 0) {
+      publish("settle-older");
+    }
+    return count;
   };
 
   const readAllProjectIcons = (): ProjectIconConfig[] =>
@@ -557,10 +657,16 @@ export default async function plugin(room: RoomPluginApi) {
           snoozedUntil: null,
           snoozedAt: null,
           wokeAcknowledgedAt: null,
+          autoSettleDisabled: false,
         },
         "settle",
       );
       return { ok: true };
+    },
+
+    async settleOlder({ hours }) {
+      const settledCount = await settleOlderThan(hours);
+      return { settledCount };
     },
 
     async unsettle({ threadId }) {
@@ -568,6 +674,7 @@ export default async function plugin(room: RoomPluginApi) {
         threadId,
         {
           settledAt: null,
+          autoSettleDisabled: true,
         },
         "unsettle",
       );
@@ -748,6 +855,7 @@ export default async function plugin(room: RoomPluginApi) {
     "Usage:",
     "  room-cli t3-inbox status [--json]",
     "  room-cli t3-inbox settle <thread-id>",
+    "  room-cli t3-inbox settle-older <hours> [--json]",
     "  room-cli t3-inbox unsettle <thread-id>",
     "  room-cli t3-inbox snooze <thread-id> <minutes>",
     "  room-cli t3-inbox wake <thread-id>",
@@ -760,6 +868,7 @@ export default async function plugin(room: RoomPluginApi) {
     commands: [
       { name: "status", summary: "Show settled/snoozed counts", usage: "room-cli t3-inbox status [--json]" },
       { name: "settle", summary: "Settle a thread", usage: "room-cli t3-inbox settle <thread-id>" },
+      { name: "settle-older", summary: "Settle all inactive threads older than N hours", usage: "room-cli t3-inbox settle-older <hours> [--json]" },
       { name: "unsettle", summary: "Return a settled thread to inbox", usage: "room-cli t3-inbox unsettle <thread-id>" },
       { name: "snooze", summary: "Snooze a thread for N minutes", usage: "room-cli t3-inbox snooze <thread-id> <minutes>" },
       { name: "wake", summary: "Wake a snoozed thread", usage: "room-cli t3-inbox wake <thread-id>" },
@@ -789,14 +898,38 @@ export default async function plugin(room: RoomPluginApi) {
       if (sub === "settle" && rest[0]) {
         upsertLifecycle(
           rest[0],
-          { settledAt: Date.now(), snoozedUntil: null, snoozedAt: null, wokeAcknowledgedAt: null },
+          {
+            settledAt: Date.now(),
+            snoozedUntil: null,
+            snoozedAt: null,
+            wokeAcknowledgedAt: null,
+            autoSettleDisabled: false,
+          },
           "cli-settle",
         );
         return { exitCode: 0, stdout: `Settled ${rest[0]}` };
       }
 
+      if (sub === "settle-older" && rest[0]) {
+        const hours = Number(rest[0]);
+        if (!Number.isFinite(hours) || hours <= 0) {
+          return { exitCode: 1, stderr: "Hours must be a positive number." };
+        }
+        const settledCount = await settleOlderThan(hours);
+        return {
+          exitCode: 0,
+          stdout: asJson
+            ? JSON.stringify({ hours, settledCount })
+            : `Settled ${settledCount} thread(s) older than ${hours}h.`,
+        };
+      }
+
       if (sub === "unsettle" && rest[0]) {
-        upsertLifecycle(rest[0], { settledAt: null }, "cli-unsettle");
+        upsertLifecycle(
+          rest[0],
+          { settledAt: null, autoSettleDisabled: true },
+          "cli-unsettle",
+        );
         return { exitCode: 0, stdout: `Un-settled ${rest[0]}` };
       }
 

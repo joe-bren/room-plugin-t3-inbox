@@ -49,6 +49,8 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const showHostName = settingsValues?.showHostName !== false;
   const showBranchInSubtitle = settingsValues?.showBranchInSubtitle === true;
   const autoAdvanceOnPark = settingsValues?.autoAdvanceOnPark !== false;
+  const autoSettleHours =
+    typeof settingsValues?.autoSettleHours === "number" ? settingsValues.autoSettleHours : 72;
 
   const [scope, setScope] = useState<string>(ALL_PROJECTS);
   const [workingExpanded, setWorkingExpanded] = useState(true);
@@ -79,9 +81,10 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
         lifecycleById: store.lifecycleById,
         projectId: scopedProjectId,
         workingShelfEnabled,
+        autoSettleHours,
         nowMs: store.nowMs,
       }),
-    [threads, store.lifecycleById, scopedProjectId, workingShelfEnabled, store.nowMs],
+    [threads, store.lifecycleById, scopedProjectId, workingShelfEnabled, autoSettleHours, store.nowMs],
   );
 
   // Build map of child/subagent threads per parent once per thread-list change.

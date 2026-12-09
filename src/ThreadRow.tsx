@@ -9,6 +9,7 @@ import {
   ThreadTitle,
   useRoomNavigate,
   useSdk,
+  useSettings,
   useSidebarThreadDraft,
   useSidebarThreadRowStatus,
   useSidebarThreadShortcut,
@@ -428,8 +429,12 @@ function useT3ContextMenuItems(params: {
     onToggleProjectScope,
   } = params;
 
+  const { values: settingsValues } = useSettings();
+  const autoSettleHours =
+    typeof settingsValues?.autoSettleHours === "number" ? settingsValues.autoSettleHours : 72;
+
   return useMemo(() => {
-    const settled = isEffectiveSettled(thread, record);
+    const settled = isEffectiveSettled(thread, record, { nowMs, autoSettleHours });
     const snoozed = isEffectiveSnoozed(thread, record, nowMs);
     const parkable = canParkThread(thread);
     const presets = resolveSnoozePresets(new Date(nowMs));
@@ -524,6 +529,7 @@ function useT3ContextMenuItems(params: {
     projectName,
     record,
     nowMs,
+    autoSettleHours,
     isScopedToProject,
     onSettle,
     onUnsettle,
@@ -1238,7 +1244,7 @@ export const SlimRow = memo(function SlimRow({
   });
 
   const wakeUntil = record?.snoozedUntil ?? null;
-  const settledAt = record?.settledAt ?? thread.updatedAt;
+  const settledAt = record?.settledAt ?? Math.max(thread.createdAt, thread.latestAttentionAt);
   const actionTarget = useMemo(() => toActionTarget(thread), [thread]);
 
   return (

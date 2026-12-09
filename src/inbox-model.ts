@@ -120,13 +120,39 @@ export function resolveUnseenWokeAt(
 export function isEffectiveSettled(
   thread: PluginSidebarThread,
   record: ThreadLifecycleRecord | undefined,
+  options?: { nowMs?: number; autoSettleHours?: number },
 ): boolean {
-  if (!record || record.settledAt === null) return false;
   if (isThreadWorking(thread)) return false;
   if (thread.hasPendingInteraction || thread.indicator === "waiting-for-input") return false;
-  // Fresh unread completion or failure after settle brings the thread back to Inbox automatically.
-  if (thread.isUnread && thread.latestAttentionAt > record.settledAt) return false;
-  return true;
+  if (thread.isPinned) return false;
+
+  if (record && record.settledAt !== null) {
+    // Fresh unread completion or failure after settle brings the thread back to Inbox automatically.
+    if (thread.isUnread && thread.latestAttentionAt > record.settledAt) return false;
+    return true;
+  }
+
+  const autoHours = options?.autoSettleHours ?? 0;
+  const nowMs = options?.nowMs;
+  if (
+    autoHours > 0 &&
+    nowMs !== undefined &&
+    !record?.autoSettleDisabled &&
+    !thread.isUnread &&
+    thread.indicator !== "unread-success" &&
+    thread.indicator !== "unread-error"
+  ) {
+    const lastMeaningfulAt = Math.max(
+      thread.createdAt,
+      thread.latestAttentionAt,
+      record?.lastCompletedAt ?? 0,
+    );
+    if (nowMs - lastMeaningfulAt >= autoHours * 60 * 60 * 1000) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 export function canParkThread(thread: PluginSidebarThread): boolean {
@@ -270,6 +296,7 @@ export function partitionT3Inbox(input: {
   lifecycleById: ReadonlyMap<string, ThreadLifecycleRecord>;
   projectId: string | null;
   workingShelfEnabled: boolean;
+  autoSettleHours?: number;
   nowMs: number;
 }): PartitionedT3Inbox {
   const visible = visibleNonArchivedThreads(input.threads);
@@ -289,7 +316,12 @@ export function partitionT3Inbox(input: {
       snoozed.push(thread);
       continue;
     }
-    if (isEffectiveSettled(thread, record)) {
+    if (
+      isEffectiveSettled(thread, record, {
+        nowMs: input.nowMs,
+        autoSettleHours: input.autoSettleHours ?? 0,
+      })
+    ) {
       settled.push(thread);
       continue;
     }
@@ -350,10 +382,12 @@ export function partitionT3Inbox(input: {
     return leftWake - rightWake || left.id.localeCompare(right.id);
   });
 
-  // Settled shelf: most recently settled on top.
+  // Settled shelf: most recently active/settled on top.
   settled.sort((left, right) => {
-    const leftSettled = input.lifecycleById.get(left.id)?.settledAt ?? left.updatedAt;
-    const rightSettled = input.lifecycleById.get(right.id)?.settledAt ?? right.updatedAt;
+    const leftSettled =
+      input.lifecycleById.get(left.id)?.settledAt ?? Math.max(left.createdAt, left.latestAttentionAt);
+    const rightSettled =
+      input.lifecycleById.get(right.id)?.settledAt ?? Math.max(right.createdAt, right.latestAttentionAt);
     return rightSettled - leftSettled || left.id.localeCompare(right.id);
   });
 

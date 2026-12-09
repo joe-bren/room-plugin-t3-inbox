@@ -129,6 +129,7 @@ test("snoozed thread parks until wake time, then wakes with Woke badge and retur
     wokeAcknowledgedAt: null,
     workingStartedAt: null,
     lastCompletedAt: null,
+    autoSettleDisabled: false,
   };
 
   assert.equal(isEffectiveSnoozed(thread, record, 5000), true);
@@ -154,12 +155,26 @@ test("settled thread stays at the bottom unless new unread activity arrives afte
     wokeAcknowledgedAt: null,
     workingStartedAt: null,
     lastCompletedAt: null,
+    autoSettleDisabled: false,
   };
 
   assert.equal(isEffectiveSettled(thread, record), true);
 
   const newlyCompleted = makeThread({ id: "thr_set", latestAttentionAt: 5000, isUnread: true });
   assert.equal(isEffectiveSettled(newlyCompleted, record), false);
+
+  // Auto-settle after 72h unless opted out via unsettle:
+  const oldMs = 100 * 60 * 60 * 1000;
+  const oldThread = makeThread({ id: "thr_old", createdAt: 1000, latestAttentionAt: 1000, isUnread: false });
+  assert.equal(isEffectiveSettled(oldThread, undefined, { nowMs: oldMs, autoSettleHours: 72 }), true);
+  assert.equal(
+    isEffectiveSettled(
+      oldThread,
+      { ...record, threadId: "thr_old", settledAt: null, autoSettleDisabled: true },
+      { nowMs: oldMs, autoSettleHours: 72 },
+    ),
+    false,
+  );
 });
 
 test("child threads hide when parent is visible and remain visible if orphaned", () => {

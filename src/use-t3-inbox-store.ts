@@ -165,6 +165,7 @@ export function useT3InboxStore(): T3InboxStore {
         wokeAcknowledgedAt: null,
         workingStartedAt: prev?.workingStartedAt ?? null,
         lastCompletedAt: prev?.lastCompletedAt ?? null,
+        autoSettleDisabled: false,
       }));
       void rpc.call("settle", { threadId }).catch(refresh);
     },
@@ -181,6 +182,7 @@ export function useT3InboxStore(): T3InboxStore {
         wokeAcknowledgedAt: prev?.wokeAcknowledgedAt ?? null,
         workingStartedAt: prev?.workingStartedAt ?? null,
         lastCompletedAt: Date.now(),
+        autoSettleDisabled: true,
       }));
       void rpc.call("unsettle", { threadId }).catch(refresh);
     },
@@ -198,6 +200,7 @@ export function useT3InboxStore(): T3InboxStore {
         wokeAcknowledgedAt: null,
         workingStartedAt: prev?.workingStartedAt ?? null,
         lastCompletedAt: prev?.lastCompletedAt ?? null,
+        autoSettleDisabled: prev?.autoSettleDisabled ?? false,
       }));
       void rpc.call("snooze", { threadId, snoozedUntil }).catch(refresh);
     },
@@ -214,6 +217,7 @@ export function useT3InboxStore(): T3InboxStore {
         wokeAcknowledgedAt: null,
         workingStartedAt: prev?.workingStartedAt ?? null,
         lastCompletedAt: Date.now(),
+        autoSettleDisabled: prev?.autoSettleDisabled ?? false,
       }));
       void rpc.call("unsnooze", { threadId }).catch(refresh);
     },
@@ -231,6 +235,7 @@ export function useT3InboxStore(): T3InboxStore {
         wokeAcknowledgedAt: at,
         workingStartedAt: prev?.workingStartedAt ?? null,
         lastCompletedAt: prev?.lastCompletedAt ?? null,
+        autoSettleDisabled: prev?.autoSettleDisabled ?? false,
       }));
       void rpc.call("acknowledgeWoke", { threadId, acknowledgedAt: at }).catch(refresh);
     },

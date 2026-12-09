@@ -41,6 +41,7 @@ export interface ThreadLifecycleRecord {
   wokeAcknowledgedAt: number | null;
   workingStartedAt: number | null;
   lastCompletedAt: number | null;
+  autoSettleDisabled: boolean;
 }
 
 export type ThreadIssueState = "open" | "in_progress" | "done" | "closed";

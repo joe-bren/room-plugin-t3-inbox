@@ -32,6 +32,7 @@ import {
   SparklesIcon,
 } from "./lucide-icons";
 import { ProjectMark } from "./project-icon";
+import { ComposeDetailsFloat } from "./ThreadDetailsFloat";
 import { useT3InboxStore } from "./use-t3-inbox-store";
 
 const LAST_PROJECT_STORAGE_KEY = "room-plugin-t3-inbox:last-compose-project";
@@ -115,6 +116,7 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
   const draftState = useDraftStore();
 
   const selectedProjectIdRef = useRef<string | null>(null);
+  const composeContainerRef = useRef<HTMLDivElement | null>(null);
 
   // Register active compose draft synchronously in useLayoutEffect (before child banner effects)
   // and park it as a visible yellow draft card only when leaving this draft!
@@ -218,10 +220,19 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
   };
 
   return (
-    <div className="relative flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-background">
+    <div
+      ref={composeContainerRef}
+      className="relative flex h-full min-h-0 flex-1 flex-col overflow-y-auto bg-background"
+    >
+      {/* Need-to-know T3 Thread Details card for New Thread (Machine + Open in VS Code + Git only when repo exists) */}
+      <ComposeDetailsFloat
+        projectId={isNoProject ? null : selectedProjectId}
+        containerRef={composeContainerRef}
+      />
+
       {/* Subtle top bar when editing a draft with content so starting a second blank thread is 1 click */}
       {hasDraftContent ? (
-        <div className="flex shrink-0 items-center justify-end px-4 pt-3">
+        <div className="flex shrink-0 items-center justify-start px-4 pt-3">
           <button
             type="button"
             onClick={handleStartBlankDraft}

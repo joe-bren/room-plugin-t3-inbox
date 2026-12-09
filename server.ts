@@ -24,6 +24,7 @@ import {
   type ProjectIconConfig,
   type ProjectScriptRecord,
   type SkillSummary,
+  type SubagentTranscriptMessage,
   type ThreadGitDetails,
   type ThreadIssueRecord,
   type ThreadLifecycleRecord,
@@ -155,6 +156,10 @@ const gitChangedFileSchema = z.object({
 const threadGitDetailsSchema = z.object({
   isGitRepo: z.boolean(),
   repoRoot: z.string().nullable(),
+  workspacePath: z.string().nullable(),
+  hostName: z.string().nullable(),
+  hostKind: z.enum(["laptop", "desktop", "cloud", "server", "linux"]).nullable(),
+  isLocal: z.boolean(),
   branch: z.string().nullable(),
   upstream: z.string().nullable(),
   ahead: z.number().int().nonnegative(),
@@ -165,6 +170,24 @@ const threadGitDetailsSchema = z.object({
   hasStagedChanges: z.boolean(),
   files: z.array(gitChangedFileSchema),
   checkedAt: z.number(),
+});
+
+const subagentTranscriptMessageSchema = z.object({
+  id: z.string(),
+  role: z.enum(["user", "assistant", "system"]),
+  text: z.string(),
+  createdAt: z.number(),
+});
+
+const subagentTranscriptSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  status: z.string(),
+  runtimeStatus: z.string(),
+  providerId: z.string(),
+  model: z.string().nullable(),
+  error: z.string().nullable(),
+  messages: z.array(subagentTranscriptMessageSchema),
 });
 
 const openInAppTargetSchema = z.enum(["vscode", "cursor", "finder", "terminal"]);
@@ -361,7 +384,8 @@ export const t3InboxRpcContract = defineRpcContract({
   getThreadGitDetails: {
     input: z
       .object({
-        threadId: z.string().trim().min(1),
+        threadId: z.string().trim().min(1).optional(),
+        projectId: z.string().trim().min(1).optional(),
         force: z.boolean().optional(),
       })
       .strict(),
@@ -370,7 +394,8 @@ export const t3InboxRpcContract = defineRpcContract({
   openInApp: {
     input: z
       .object({
-        threadId: z.string().trim().min(1),
+        threadId: z.string().trim().min(1).optional(),
+        projectId: z.string().trim().min(1).optional(),
         app: openInAppTargetSchema,
       })
       .strict(),
@@ -379,7 +404,8 @@ export const t3InboxRpcContract = defineRpcContract({
   gitCommit: {
     input: z
       .object({
-        threadId: z.string().trim().min(1),
+        threadId: z.string().trim().min(1).optional(),
+        projectId: z.string().trim().min(1).optional(),
         message: z.string().trim().min(1).max(500),
         push: z.boolean().optional(),
         paths: z.array(z.string().min(1).max(600)).max(200).optional(),
@@ -417,8 +443,17 @@ export const t3InboxRpcContract = defineRpcContract({
       children: z.array(childAgentSummarySchema),
     }),
   },
-  listGitRefs: {
+  getThreadTranscript: {
     input: threadIdInput,
+    output: subagentTranscriptSchema,
+  },
+  listGitRefs: {
+    input: z
+      .object({
+        threadId: z.string().trim().min(1).optional(),
+        projectId: z.string().trim().min(1).optional(),
+      })
+      .strict(),
     output: z.object({
       refs: z.array(gitRefItemSchema),
     }),
@@ -426,7 +461,8 @@ export const t3InboxRpcContract = defineRpcContract({
   checkoutGitRef: {
     input: z
       .object({
-        threadId: z.string().trim().min(1),
+        threadId: z.string().trim().min(1).optional(),
+        projectId: z.string().trim().min(1).optional(),
         name: z.string().trim().min(1).max(300),
         isRemote: z.boolean().optional(),
       })
@@ -928,27 +964,81 @@ export default async function plugin(room: RoomPluginApi) {
     }
   };
 
+  interface AuthorizedWorkspace {
+    canonicalDir: string;
+    hostId: string;
+    hostName: string | null;
+    hostKind: HostSummary["kind"] | null;
+    projectId: string;
+  }
+
   /**
    * Server-authoritative workspace lookup: resolves a thread's verified local directory
    * from Cloudroom SDK metadata (never trusts arbitrary caller-supplied filesystem paths).
    */
   const resolveAuthorizedThreadWorkspace = async (
     threadId: string,
-  ): Promise<{ canonicalDir: string; hostId: string; projectId: string } | null> => {
+  ): Promise<AuthorizedWorkspace | null> => {
     try {
       const thread = await room.sdk.threads.get({ threadId });
       if (!thread || thread.executionTarget === "cloud" || !thread.environmentId) return null;
       const env = await room.sdk.environments.get({ environmentId: thread.environmentId });
       if (!env || !env.path) return null;
       const hosts = await readHosts(false);
-      const host = hosts.find((h) => h.id === env.hostId);
+      const host = hosts.find((h) => h.id === env.hostId) ?? null;
       if (host && (!host.isLocal || host.isCloud)) return null;
       const canonicalDir = validateLocalDirectory(env.path);
       if (!canonicalDir) return null;
-      return { canonicalDir, hostId: env.hostId, projectId: thread.projectId };
+      return {
+        canonicalDir,
+        hostId: env.hostId,
+        hostName: host?.name ?? null,
+        hostKind: host?.kind ?? null,
+        projectId: thread.projectId,
+      };
     } catch {
       return null;
     }
+  };
+
+  /**
+   * Server-authoritative project workspace lookup for New Thread compose cards (no threadId yet).
+   */
+  const resolveAuthorizedProjectWorkspace = async (
+    projectId: string,
+  ): Promise<AuthorizedWorkspace | null> => {
+    try {
+      const projects = await room.sdk.projects.list({ includePersonal: false });
+      const project = projects.find((p) => p.id === projectId);
+      if (!project) return null;
+      const source =
+        project.sources.find((s) => s.type === "local_path" && s.isDefault) ??
+        project.sources.find((s) => s.type === "local_path");
+      if (!source || source.type !== "local_path") return null;
+      const hosts = await readHosts(false);
+      const host = hosts.find((h) => h.id === source.hostId) ?? null;
+      if (host && (!host.isLocal || host.isCloud)) return null;
+      const canonicalDir = validateLocalDirectory(source.path);
+      if (!canonicalDir) return null;
+      return {
+        canonicalDir,
+        hostId: source.hostId,
+        hostName: host?.name ?? null,
+        hostKind: host?.kind ?? null,
+        projectId: project.id,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveAuthorizedWorkspace = async (target: {
+    threadId?: string;
+    projectId?: string;
+  }): Promise<AuthorizedWorkspace | null> => {
+    if (target.threadId) return resolveAuthorizedThreadWorkspace(target.threadId);
+    if (target.projectId) return resolveAuthorizedProjectWorkspace(target.projectId);
+    return null;
   };
 
   const isSafeRelativePathInsideRoot = (repoRoot: string, relPath: string): string | null => {
@@ -993,9 +1083,18 @@ export default async function plugin(room: RoomPluginApi) {
     return counts;
   };
 
-  const emptyGitDetails = (): ThreadGitDetails => ({
+  const emptyGitDetails = (meta?: {
+    workspacePath?: string | null;
+    hostName?: string | null;
+    hostKind?: HostSummary["kind"] | null;
+    isLocal?: boolean;
+  }): ThreadGitDetails => ({
     isGitRepo: false,
     repoRoot: null,
+    workspacePath: meta?.workspacePath ?? null,
+    hostName: meta?.hostName ?? null,
+    hostKind: meta?.hostKind ?? null,
+    isLocal: meta?.isLocal ?? true,
     branch: null,
     upstream: null,
     ahead: 0,
@@ -1807,23 +1906,34 @@ export default async function plugin(room: RoomPluginApi) {
       };
     },
 
-    async getThreadGitDetails({ threadId, force }) {
-      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+    async getThreadGitDetails({ threadId, projectId, force }) {
+      const workspace = await resolveAuthorizedWorkspace({ threadId, projectId });
       if (!workspace) {
-        const empty = emptyGitDetails();
+        const hosts = await readHosts(false);
+        const localHost = hosts.find((h) => h.isLocal && !h.isCloud) ?? null;
+        const empty = emptyGitDetails({
+          workspacePath: null,
+          hostName: localHost?.name ?? null,
+          hostKind: localHost?.kind ?? null,
+          isLocal: true,
+        });
         return { ...empty, files: [] };
       }
       const details = await readThreadGitDetails(workspace.canonicalDir, force === true);
       return {
         ...details,
+        workspacePath: workspace.canonicalDir,
+        hostName: workspace.hostName,
+        hostKind: workspace.hostKind,
+        isLocal: true,
         files: [...details.files],
       };
     },
 
-    async openInApp({ threadId, app }) {
-      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+    async openInApp({ threadId, projectId, app }) {
+      const workspace = await resolveAuthorizedWorkspace({ threadId, projectId });
       if (!workspace) {
-        throw new Error("Thread does not have an accessible local workspace directory.");
+        throw new Error("No accessible local workspace directory for this selection.");
       }
       const dir = workspace.canonicalDir;
       if (process.platform === "darwin") {
@@ -1865,10 +1975,10 @@ export default async function plugin(room: RoomPluginApi) {
       return { ok: true };
     },
 
-    async gitCommit({ threadId, message, push, paths }) {
-      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+    async gitCommit({ threadId, projectId, message, push, paths }) {
+      const workspace = await resolveAuthorizedWorkspace({ threadId, projectId });
       if (!workspace) {
-        throw new Error("Thread does not have an accessible local git workspace.");
+        throw new Error("No accessible local git workspace.");
       }
       const cleanMessage = message.trim();
       if (!cleanMessage) {
@@ -2073,8 +2183,88 @@ export default async function plugin(room: RoomPluginApi) {
       }
     },
 
-    async listGitRefs({ threadId }) {
-      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+    async getThreadTranscript({ threadId }) {
+      const [thread, timeline, output] = await Promise.all([
+        room.sdk.threads.get({ threadId }),
+        room.sdk.threads.timeline({ threadId }).catch(() => null),
+        room.sdk.threads.output({ threadId }).catch(() => null),
+      ]);
+
+      const messages: SubagentTranscriptMessage[] = [];
+      const seenIds = new Set<string>();
+
+      const walkRows = (rows: unknown) => {
+        if (!Array.isArray(rows)) return;
+        for (const raw of rows) {
+          if (!raw || typeof raw !== "object") continue;
+          const row = raw as Record<string, unknown>;
+          if (row.kind === "conversation") {
+            const role = row.role === "user" ? "user" : row.role === "assistant" ? "assistant" : null;
+            const text = typeof row.text === "string" ? row.text.trim() : "";
+            const id = typeof row.id === "string" ? row.id : `msg_${messages.length}`;
+            const createdAt = typeof row.createdAt === "number" ? row.createdAt : thread.createdAt;
+            if (role && text && !seenIds.has(id)) {
+              seenIds.add(id);
+              messages.push({ id, role, text: text.slice(0, 16_000), createdAt });
+            }
+          } else if (row.kind === "turn" && Array.isArray(row.children)) {
+            walkRows(row.children);
+          }
+        }
+      };
+
+      if (timeline && typeof timeline === "object" && "rows" in timeline) {
+        walkRows((timeline as { rows?: unknown }).rows);
+      }
+
+      // Append live partial output or final output if timeline hasn't materialized it yet.
+      const liveText =
+        output && typeof output.partialOutput === "string" && output.partialOutput.trim()
+          ? output.partialOutput.trim()
+          : output && typeof output.output === "string" && output.output.trim()
+            ? output.output.trim()
+            : null;
+      if (liveText) {
+        const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+        if (!lastAssistant || lastAssistant.text.trim() !== liveText) {
+          messages.push({
+            id: `live_${threadId}`,
+            role: "assistant",
+            text: liveText.slice(0, 16_000),
+            createdAt: thread.updatedAt,
+          });
+        }
+      }
+
+      const runtimeStatus =
+        thread.runtime && typeof thread.runtime === "object" && "displayStatus" in thread.runtime
+          ? String((thread.runtime as { displayStatus?: unknown }).displayStatus ?? thread.status)
+          : thread.status;
+      const execRecord =
+        "execution" in thread && thread.execution && typeof thread.execution === "object"
+          ? (thread.execution as { model?: unknown })
+          : null;
+      const model =
+        execRecord && typeof execRecord.model === "string"
+          ? execRecord.model
+          : "model" in thread && typeof (thread as { model?: unknown }).model === "string"
+            ? (thread as { model: string }).model
+            : null;
+
+      return {
+        id: thread.id,
+        title: (thread.title ?? thread.titleFallback ?? thread.id).trim() || thread.id,
+        status: thread.status,
+        runtimeStatus,
+        providerId: thread.providerId,
+        model,
+        error: output?.error ?? null,
+        messages: messages.slice(-60),
+      };
+    },
+
+    async listGitRefs({ threadId, projectId }) {
+      const workspace = await resolveAuthorizedWorkspace({ threadId, projectId });
       if (!workspace) return { refs: [] };
       try {
         const { stdout: topLevel } = await execFileAsync(
@@ -2124,10 +2314,10 @@ export default async function plugin(room: RoomPluginApi) {
       }
     },
 
-    async checkoutGitRef({ threadId, name, isRemote }) {
-      const workspace = await resolveAuthorizedThreadWorkspace(threadId);
+    async checkoutGitRef({ threadId, projectId, name, isRemote }) {
+      const workspace = await resolveAuthorizedWorkspace({ threadId, projectId });
       if (!workspace) {
-        throw new Error("Thread does not have an accessible local git workspace.");
+        throw new Error("No accessible local git workspace.");
       }
       const cleanName = name.trim();
       if (

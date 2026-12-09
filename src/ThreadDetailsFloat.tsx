@@ -29,6 +29,7 @@ import {
   CircleCheckIcon,
   CircleDashedIcon,
   CloudIcon,
+  Columns2Icon,
   CopyIcon,
   CursorLogoIcon,
   ExternalLinkIcon,
@@ -56,6 +57,7 @@ import {
   Trash2Icon,
   TriangleAlertIcon,
   VsCodeLogoIcon,
+  XIcon,
 } from "./lucide-icons";
 import {
   classifyHostMachine,
@@ -65,6 +67,7 @@ import {
   type HostMachineKind,
   type OpenInAppTarget,
   type ProjectScriptRecord,
+  type SubagentTranscript,
   type ThreadGitDetails,
   type ThreadIssueRecord,
 } from "./shared";
@@ -412,6 +415,12 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [preferredTarget, setPreferredTarget] = useState<PreferredOpenTarget>(readPreferredOpenTarget);
   const [issueDialogOpen, setIssueDialogOpen] = useState(false);
+  const [inspectedSubagentId, setInspectedSubagentId] = useState<string | null>(null);
+
+  // Close inspected subagent side popup when switching main threads.
+  useEffect(() => {
+    setInspectedSubagentId(null);
+  }, [threadId]);
 
   const placement = useThreadPanePlacement(anchorEl, showThreadDetailsCard, isCompactViewport);
   const mode = placement.canFloatInline ? "inline" : "popover";
@@ -787,6 +796,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
       projectScripts={projectScripts}
       childAgents={childAgents}
       parentThread={parentThread}
+      inspectedSubagentId={inspectedSubagentId}
       failedChildCount={failedChildCount}
       workingChildCount={workingChildCount}
       inputChildCount={inputChildCount}
@@ -805,6 +815,14 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
         return created !== null;
       }}
       onDeleteScript={(id) => store.deleteProjectScript(id, thread.projectId)}
+      onSelectSubagent={(childId, split) => {
+        if (split) {
+          setPopoverOpen(false);
+          navigate.toThread(childId, { split: true });
+          return;
+        }
+        setInspectedSubagentId((prev) => (prev === childId ? null : childId));
+      }}
       onNavigateThread={(targetId, split) => {
         setPopoverOpen(false);
         navigate.toThread(targetId, { split });
@@ -913,6 +931,26 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
           )
         : null}
 
+      {inspectedSubagentId ? (
+        <SubagentSidePopup
+          subagentId={inspectedSubagentId}
+          top={mode === "inline" ? placement.top : 56}
+          anchorRight={mode === "inline" ? placement.right + CARD_WIDTH + 10 : CARD_WIDTH + 24}
+          maxHeight={mode === "inline" ? placement.maxHeight : 640}
+          onClose={() => setInspectedSubagentId(null)}
+          onOpenSplit={(id) => {
+            setInspectedSubagentId(null);
+            setPopoverOpen(false);
+            navigate.toThread(id, { split: true });
+          }}
+          onOpenFull={(id) => {
+            setInspectedSubagentId(null);
+            setPopoverOpen(false);
+            navigate.toThread(id);
+          }}
+        />
+      ) : null}
+
       {issueDialogOpen ? (
         <IssueDialog
           open
@@ -958,6 +996,7 @@ function ThreadDetailsCardBody({
   projectScripts,
   childAgents,
   parentThread,
+  inspectedSubagentId,
   failedChildCount,
   workingChildCount,
   inputChildCount,
@@ -973,9 +1012,10 @@ function ThreadDetailsCardBody({
   onRunScript,
   onAddScript,
   onDeleteScript,
+  onSelectSubagent,
   onNavigateThread,
 }: {
-  thread: PluginSidebarThread;
+  thread: PluginSidebarThread | null;
   projectIsPersonal: boolean;
   hostMeta: { name: string; kind: HostMachineKind; isLocal: boolean; isCloud: boolean };
   workspacePath: string | null;
@@ -987,6 +1027,7 @@ function ThreadDetailsCardBody({
   projectScripts: readonly ProjectScriptRecord[];
   childAgents: readonly ChildAgentSummary[];
   parentThread: PluginSidebarThread | null;
+  inspectedSubagentId: string | null;
   failedChildCount: number;
   workingChildCount: number;
   inputChildCount: number;
@@ -998,11 +1039,12 @@ function ThreadDetailsCardBody({
   onCommit: (message: string, push: boolean) => Promise<boolean>;
   onOpenChangedFile: (relPath: string) => void;
   onOpenUrl: (url: string) => void;
-  onOpenIssueDialog: () => void;
-  onRunScript: (script: ProjectScriptRecord) => void;
-  onAddScript: (name: string, command: string) => Promise<boolean>;
-  onDeleteScript: (id: string) => void;
-  onNavigateThread: (threadId: string, split: boolean) => void;
+  onOpenIssueDialog?: () => void;
+  onRunScript?: (script: ProjectScriptRecord) => void;
+  onAddScript?: (name: string, command: string) => Promise<boolean>;
+  onDeleteScript?: (id: string) => void;
+  onSelectSubagent?: (threadId: string, split: boolean) => void;
+  onNavigateThread?: (threadId: string, split: boolean) => void;
 }) {
   const portalScopeProps = usePortalScopeProps();
   const [addingScript, setAddingScript] = useState(false);
@@ -1017,11 +1059,14 @@ function ThreadDetailsCardBody({
   const [changesExpanded, setChangesExpanded] = useState(false);
   const [agentsExpanded, setAgentsExpanded] = useState(false);
 
-  const branchName = gitDetails?.branch ?? thread.environment?.branchName ?? null;
+  const branchName = gitDetails?.isGitRepo
+    ? gitDetails.branch
+    : thread?.environment?.branchName ?? null;
   const isGitRepo = gitDetails?.isGitRepo === true;
   const hasVersionControlSection =
     Boolean(branchName) || isGitRepo || pullRequest !== null || allIssues.length > 0;
-  const totalAgentsCount = childAgents.length + thread.activity.backgroundAgents;
+  const backgroundAgentsCount = thread?.activity.backgroundAgents ?? 0;
+  const totalAgentsCount = childAgents.length + backgroundAgentsCount;
   const hasAgentsSection = totalAgentsCount > 0 || parentThread !== null;
 
   const prInfo = pullRequest ? pullRequestSummary(pullRequest) : null;
@@ -1031,7 +1076,7 @@ function ThreadDetailsCardBody({
   const handleSaveScript = async () => {
     const cleanName = scriptName.trim();
     const cleanCmd = scriptCommand.trim();
-    if (!cleanName || !cleanCmd || savingScript) return;
+    if (!cleanName || !cleanCmd || savingScript || !onAddScript) return;
     setSavingScript(true);
     try {
       const saved = await onAddScript(cleanName, cleanCmd);
@@ -1182,13 +1227,15 @@ function ThreadDetailsCardBody({
                     <CopyIcon className="size-3.5 shrink-0 text-muted-foreground" />
                     <span>Copy path</span>
                   </DropdownMenu.Item>
-                  <DropdownMenu.Item
-                    onSelect={onOpenIssueDialog}
-                    className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
-                  >
-                    <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                    <span>Link issue…</span>
-                  </DropdownMenu.Item>
+                  {onOpenIssueDialog ? (
+                    <DropdownMenu.Item
+                      onSelect={onOpenIssueDialog}
+                      className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none transition-colors hover:bg-accent focus:bg-accent data-[highlighted]:bg-accent"
+                    >
+                      <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span>Link issue…</span>
+                    </DropdownMenu.Item>
+                  ) : null}
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
@@ -1209,8 +1256,11 @@ function ThreadDetailsCardBody({
           <div key={script.id} className="group/script flex items-center rounded-lg">
             <button
               type="button"
-              title={`Run: ${script.command}`}
-              onClick={() => onRunScript(script)}
+              title={onRunScript ? `Run: ${script.command}` : script.command}
+              onClick={() => {
+                if (onRunScript) onRunScript(script);
+                else onCopyText(script.command, "script command");
+              }}
               className={cn(
                 "flex h-8 min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] font-medium text-foreground/85 transition-colors",
                 ROW_HOVER,
@@ -1219,20 +1269,22 @@ function ThreadDetailsCardBody({
               <PlayIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <span className="min-w-0 flex-1 truncate">{script.name}</span>
             </button>
-            <button
-              type="button"
-              aria-label={`Delete ${script.name}`}
-              title="Delete script"
-              onClick={() => onDeleteScript(script.id)}
-              className="mr-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive group-hover/script:opacity-100 focus-visible:opacity-100"
-            >
-              <Trash2Icon className="size-3" />
-            </button>
+            {onDeleteScript ? (
+              <button
+                type="button"
+                aria-label={`Delete ${script.name}`}
+                title="Delete script"
+                onClick={() => onDeleteScript(script.id)}
+                className="mr-1 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive group-hover/script:opacity-100 focus-visible:opacity-100"
+              >
+                <Trash2Icon className="size-3" />
+              </button>
+            ) : null}
           </div>
         ))}
 
         {/* + Add project script */}
-        {!projectIsPersonal ? (
+        {!projectIsPersonal && onAddScript ? (
           addingScript ? (
             <div className="mt-1 flex flex-col gap-1.5 rounded-lg border border-border/70 bg-background/60 p-2">
               <input
@@ -1297,7 +1349,7 @@ function ThreadDetailsCardBody({
           {branchName ? (
             <BranchSearchPopover
               branchName={branchName}
-              isWorktree={thread.environment?.isWorktree === true}
+              isWorktree={thread?.environment?.isWorktree === true}
               ahead={gitDetails?.ahead ?? 0}
               behind={gitDetails?.behind ?? 0}
               canSearchRefs={hostMeta.isLocal && isGitRepo}
@@ -1341,7 +1393,7 @@ function ThreadDetailsCardBody({
               type="button"
               onClick={() => {
                 if (issue.url) onOpenUrl(issue.url);
-                else onOpenIssueDialog();
+                else onOpenIssueDialog?.();
               }}
               className={cn(
                 "flex w-full cursor-pointer items-start gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors",
@@ -1584,7 +1636,7 @@ function ThreadDetailsCardBody({
 
           {agentsExpanded ? (
             <div className="mt-1 flex max-h-56 flex-col gap-0.5 overflow-y-auto px-0.5 pb-0.5">
-              {parentThread ? (
+              {parentThread && onNavigateThread ? (
                 <button
                   type="button"
                   onClick={(e) => onNavigateThread(parentThread.id, e.metaKey || e.ctrlKey)}
@@ -1604,13 +1656,17 @@ function ThreadDetailsCardBody({
                   <ChildAgentSummaryRow
                     key={child.id}
                     child={child}
-                    onSelect={(split) => onNavigateThread(child.id, split)}
+                    isSelected={inspectedSubagentId === child.id}
+                    onSelect={(split) => {
+                      if (onSelectSubagent) onSelectSubagent(child.id, split);
+                      else onNavigateThread?.(child.id, split);
+                    }}
                   />
                 ))}
-                {childAgents.length === 0 && thread.activity.backgroundAgents > 0 ? (
+                {childAgents.length === 0 && backgroundAgentsCount > 0 ? (
                   <li className="list-none px-2 py-1.5 text-xs text-muted-foreground">
-                    {thread.activity.backgroundAgents} background{" "}
-                    {thread.activity.backgroundAgents === 1 ? "agent" : "agents"} running
+                    {backgroundAgentsCount} background{" "}
+                    {backgroundAgentsCount === 1 ? "agent" : "agents"} running
                   </li>
                 ) : null}
               </ul>
@@ -1647,7 +1703,7 @@ function BranchSearchPopover({
   onSelectRef: (ref: GitRefItem) => Promise<boolean>;
   onCopyBranch: () => void;
   onRefreshGit: () => void;
-  onOpenIssueDialog: () => void;
+  onOpenIssueDialog?: () => void;
 }) {
   const portalScopeProps = usePortalScopeProps();
   const [open, setOpen] = useState(false);
@@ -1835,17 +1891,19 @@ function BranchSearchPopover({
                 <span>Refresh</span>
               </button>
             ) : null}
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenIssueDialog();
-              }}
-              className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-            >
-              <PlusIcon className="size-3" />
-              <span>Issue</span>
-            </button>
+            {onOpenIssueDialog ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenIssueDialog();
+                }}
+                className="flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+              >
+                <PlusIcon className="size-3" />
+                <span>Issue</span>
+              </button>
+            ) : null}
           </div>
         </PopoverPrimitive.Content>
       </PopoverPrimitive.Portal>
@@ -1855,9 +1913,11 @@ function BranchSearchPopover({
 
 function ChildAgentSummaryRow({
   child,
+  isSelected,
   onSelect,
 }: {
   child: ChildAgentSummary;
+  isSelected?: boolean;
   onSelect: (split: boolean) => void;
 }) {
   const working = isChildAgentWorking(child);
@@ -1875,7 +1935,7 @@ function ChildAgentSummaryRow({
         }}
         className={cn(
           "flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors",
-          ROW_HOVER,
+          isSelected ? "bg-accent text-accent-foreground" : ROW_HOVER,
         )}
       >
         <span className="shrink-0">
@@ -1918,5 +1978,593 @@ function ChildAgentSummaryRow({
         </span>
       </button>
     </li>
+  );
+}
+
+/**
+ * Floating side menu popup anchored to the LEFT of the Thread Details card when a user
+ * clicks a subagent inside "Previous agents" — lets you inspect the subagent thread in full
+ * without ever replacing the main thread!
+ */
+function SubagentSidePopup({
+  subagentId,
+  top,
+  anchorRight,
+  maxHeight,
+  onClose,
+  onOpenSplit,
+  onOpenFull,
+}: {
+  subagentId: string;
+  top: number;
+  anchorRight: number;
+  maxHeight: number;
+  onClose: () => void;
+  onOpenSplit: (id: string) => void;
+  onOpenFull: (id: string) => void;
+}) {
+  const rpc = useRpc<typeof t3InboxRpcContract>();
+  const portalScopeProps = usePortalScopeProps();
+  const [transcript, setTranscript] = useState<SubagentTranscript | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [expandedUserIds, setExpandedUserIds] = useState<ReadonlySet<string>>(new Set());
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const reqSeqRef = useRef(0);
+
+  const loadTranscript = useCallback(
+    async (silent = false) => {
+      const seq = ++reqSeqRef.current;
+      if (!silent) setLoading(true);
+      try {
+        const res = await rpc.call("getThreadTranscript", { threadId: subagentId });
+        if (reqSeqRef.current === seq) {
+          setTranscript(res);
+        }
+      } catch {
+        // Keep previous snapshot on transient error.
+      } finally {
+        if (reqSeqRef.current === seq) setLoading(false);
+      }
+    },
+    [rpc, subagentId],
+  );
+
+  useEffect(() => {
+    setTranscript(null);
+    setExpandedUserIds(new Set());
+    void loadTranscript(false);
+  }, [subagentId, loadTranscript]);
+
+  // Auto-refresh every 3s ONLY while this subagent is actively working.
+  const isWorking = Boolean(
+    transcript &&
+      (transcript.status === "active" ||
+        transcript.status === "starting" ||
+        transcript.status === "stopping"),
+  );
+  useEffect(() => {
+    if (!isWorking) return undefined;
+    const id = window.setInterval(() => {
+      void loadTranscript(true);
+    }, 3_000);
+    return () => window.clearInterval(id);
+  }, [isWorking, loadTranscript]);
+
+  // Close cleanly on Escape key.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  const handleCopy = (text: string) => {
+    void navigator.clipboard?.writeText(text).then(
+      () => toast.success("Copied reply"),
+      () => toast.error("Could not copy"),
+    );
+  };
+
+  if (typeof document === "undefined") return null;
+
+  const isFailed = transcript?.runtimeStatus === "error" || transcript?.status === "failed";
+  const clampedRight = Math.min(anchorRight, Math.max(12, window.innerWidth - 360));
+  const popupWidth = Math.min(440, Math.max(320, window.innerWidth - clampedRight - 24));
+  const popupMaxHeight = Math.max(280, Math.min(maxHeight, window.innerHeight - top - 24));
+
+  return createPortal(
+    <section
+      {...portalScopeProps}
+      aria-label={transcript ? `Subagent: ${transcript.title}` : "Subagent thread"}
+      style={{
+        position: "fixed",
+        top,
+        right: clampedRight,
+        width: popupWidth,
+        maxHeight: popupMaxHeight,
+      }}
+      className="z-40 flex flex-col overflow-hidden rounded-2xl border border-border/80 bg-popover/98 text-popover-foreground shadow-2xl backdrop-blur-md"
+    >
+      {/* Header */}
+      <div className="flex shrink-0 items-center gap-2 border-b border-border/70 px-3 py-2.5">
+        <span className="shrink-0">
+          {isFailed ? (
+            <CircleAlertIcon className="size-4 text-destructive" />
+          ) : isWorking ? (
+            <CircleDashedIcon className="size-4 animate-spin text-sky-500" />
+          ) : (
+            <BotIcon className="size-4 text-muted-foreground" />
+          )}
+        </span>
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-xs font-semibold text-foreground">
+            {transcript?.title ?? "Loading subagent…"}
+          </div>
+          {transcript ? (
+            <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <span className="truncate">{transcript.model ?? transcript.providerId}</span>
+              <span>·</span>
+              <span
+                className={cn(
+                  isFailed
+                    ? "text-destructive"
+                    : isWorking
+                      ? "text-sky-500 dark:text-sky-400"
+                      : "text-emerald-500 dark:text-emerald-400",
+                )}
+              >
+                {isFailed ? "Failed" : isWorking ? "Working" : "Done"}
+              </span>
+            </div>
+          ) : null}
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <button
+            type="button"
+            title="Refresh"
+            aria-label="Refresh subagent output"
+            onClick={() => void loadTranscript(false)}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <RefreshCwIcon className={cn("size-3.5", loading && "animate-spin")} />
+          </button>
+          <button
+            type="button"
+            title="Open in split pane"
+            aria-label="Open subagent in split pane"
+            onClick={() => onOpenSplit(subagentId)}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <Columns2Icon className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Open full thread"
+            aria-label="Open full subagent thread"
+            onClick={() => onOpenFull(subagentId)}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <ExternalLinkIcon className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Close"
+            aria-label="Close subagent preview"
+            onClick={onClose}
+            className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <XIcon className="size-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div
+        ref={scrollRef}
+        className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3 text-xs leading-relaxed"
+      >
+        {loading && !transcript ? (
+          <div className="py-8 text-center text-muted-foreground">Loading thread…</div>
+        ) : transcript && transcript.messages.length === 0 ? (
+          <div className="py-8 text-center text-muted-foreground">
+            {isWorking ? "Subagent is running…" : "No messages yet."}
+          </div>
+        ) : (
+          transcript?.messages.map((msg) => {
+            if (msg.role === "user") {
+              const isLong = msg.text.length > 260;
+              const isExpanded = expandedUserIds.has(msg.id);
+              return (
+                <div
+                  key={msg.id}
+                  className="rounded-xl border border-border/60 bg-muted/40 px-2.5 py-2 text-muted-foreground"
+                >
+                  <div className="mb-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wide text-muted-foreground/75">
+                    <span>Prompt</span>
+                    {isLong ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedUserIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(msg.id)) next.delete(msg.id);
+                            else next.add(msg.id);
+                            return next;
+                          })
+                        }
+                        className="cursor-pointer normal-case tracking-normal text-foreground/75 hover:underline"
+                      >
+                        {isExpanded ? "Collapse" : "Expand"}
+                      </button>
+                    ) : null}
+                  </div>
+                  <div className="whitespace-pre-wrap break-words text-[11px] text-foreground/80">
+                    {isLong && !isExpanded ? `${msg.text.slice(0, 260)}…` : msg.text}
+                  </div>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={msg.id}
+                className="group/msg relative rounded-xl border border-border/50 bg-background/55 px-3 py-2.5 text-foreground/90"
+              >
+                <button
+                  type="button"
+                  title="Copy reply"
+                  aria-label="Copy reply"
+                  onClick={() => handleCopy(msg.text)}
+                  className="absolute right-2 top-2 inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-popover/90 text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground group-hover/msg:opacity-100"
+                >
+                  <CopyIcon className="size-3" />
+                </button>
+                <div className="whitespace-pre-wrap break-words text-xs leading-relaxed">
+                  {msg.text}
+                </div>
+              </div>
+            );
+          })
+        )}
+
+        {transcript?.error ? (
+          <div className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {transcript.error}
+          </div>
+        ) : null}
+      </div>
+    </section>,
+    document.body,
+  );
+}
+
+/**
+ * Need-to-know T3 Thread Details card for the New Thread compose page (`T3ComposePage`).
+ *
+ * - On "No project" or non-git folders: shows ONLY Section 1 (Machine + Open in VS Code + Add project script),
+ *   with ZERO Git section and ZERO Previous agents section.
+ * - Once a project WITH a git repository is selected: adds Section 2 (Branch search, Commit, Changes),
+ *   still with ZERO Previous agents section (since no subagents exist yet).
+ * - Automatically collapses into a top-right "Thread details" button whenever the compose area
+ *   is narrower than 1140px or Cloudroom's right side panel is open.
+ */
+export function ComposeDetailsFloat({
+  projectId,
+  containerRef,
+}: {
+  projectId: string | null;
+  containerRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  const { values: settingsValues } = useSettings();
+  const store = useT3InboxStore();
+  const rpc = useRpc<typeof t3InboxRpcContract>();
+  const navigate = useRoomNavigate();
+  const portalScopeProps = usePortalScopeProps();
+
+  const showThreadDetailsCard = settingsValues?.showThreadDetailsCard !== false;
+  const [inlineOpen, setInlineOpen] = useState<boolean>(readStoredInlineOpen);
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  const [preferredTarget, setPreferredTarget] = useState<PreferredOpenTarget>(readPreferredOpenTarget);
+  const [canFloatInline, setCanFloatInline] = useState(false);
+
+  useLayoutEffect(() => {
+    const el = containerRef.current;
+    if (!showThreadDetailsCard || !el || typeof window === "undefined") {
+      setCanFloatInline(false);
+      return undefined;
+    }
+
+    let disposed = false;
+    let rafId: number | null = null;
+    const measure = () => {
+      rafId = null;
+      if (disposed || !el.isConnected) return;
+      const rect = el.getBoundingClientRect();
+      const sidePanelOpen = isCloudroomRightPanelOpen(null);
+      const next = !sidePanelOpen && rect.width >= MIN_INLINE_PANE_WIDTH && rect.height >= MIN_INLINE_PANE_HEIGHT;
+      setCanFloatInline((prev) => (prev === next ? prev : next));
+    };
+    const schedule = () => {
+      if (disposed || rafId !== null) return;
+      rafId = requestAnimationFrame(measure);
+    };
+
+    measure();
+    const ro = new ResizeObserver(schedule);
+    ro.observe(el);
+    window.addEventListener("resize", schedule);
+    return () => {
+      disposed = true;
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro.disconnect();
+      window.removeEventListener("resize", schedule);
+    };
+  }, [containerRef, showThreadDetailsCard]);
+
+  const mode = canFloatInline ? "inline" : "popover";
+  useLayoutEffect(() => {
+    if (mode === "inline" && popoverOpen) setPopoverOpen(false);
+  }, [mode, popoverOpen]);
+
+  const [gitDetails, setGitDetails] = useState<ThreadGitDetails | null>(null);
+  const [gitLoading, setGitLoading] = useState(false);
+  const reqSeqRef = useRef(0);
+
+  const fetchProjectDetails = useCallback(
+    async (force = false) => {
+      const seq = ++reqSeqRef.current;
+      if (!projectId) {
+        setGitDetails(null);
+        setGitLoading(false);
+        return;
+      }
+      setGitLoading(true);
+      try {
+        const res = await rpc.call("getThreadGitDetails", { projectId, force });
+        if (reqSeqRef.current === seq) setGitDetails(res);
+      } catch {
+        // Keep prior snapshot on transient error.
+      } finally {
+        if (reqSeqRef.current === seq) setGitLoading(false);
+      }
+    },
+    [rpc, projectId],
+  );
+
+  useEffect(() => {
+    reqSeqRef.current += 1;
+    setGitDetails(null);
+    setGitLoading(false);
+    if (projectId) void fetchProjectDetails(false);
+  }, [projectId, fetchProjectDetails]);
+
+  const localHost = useMemo(
+    () => store.hosts.find((h) => h.isLocal && !h.isCloud) ?? store.hosts[0] ?? null,
+    [store.hosts],
+  );
+
+  const hostMeta = useMemo(
+    () => ({
+      name: gitDetails?.hostName ?? localHost?.name ?? "This Mac",
+      kind: (gitDetails?.hostKind ?? localHost?.kind ?? "laptop") as HostMachineKind,
+      isLocal: gitDetails ? gitDetails.isLocal : localHost ? localHost.isLocal : true,
+      isCloud: localHost ? localHost.isCloud : false,
+    }),
+    [gitDetails, localHost],
+  );
+
+  const workspacePath = projectId ? gitDetails?.workspacePath ?? null : null;
+  const projectScripts = projectId
+    ? store.projectScriptsByProjectId.get(projectId) ?? EMPTY_SCRIPTS
+    : EMPTY_SCRIPTS;
+
+  const handleOpenIn = useCallback(
+    async (target: OpenInAppTarget, remember = false) => {
+      if (!projectId) return;
+      if (remember && (target === "vscode" || target === "cursor" || target === "finder")) {
+        setPreferredTarget(target);
+        writePreferredOpenTarget(target);
+      }
+      try {
+        await rpc.call("openInApp", { projectId, app: target });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `Could not open in ${target}`);
+      }
+    },
+    [rpc, projectId],
+  );
+
+  const handleCopyText = useCallback((value: string, label: string) => {
+    void navigator.clipboard?.writeText(value).then(
+      () => toast.success(`Copied ${label}`),
+      () => toast.error(`Could not copy ${label}`),
+    );
+  }, []);
+
+  const handleListRefs = useCallback(async (): Promise<GitRefItem[]> => {
+    if (!projectId) return [];
+    try {
+      const res = await rpc.call("listGitRefs", { projectId });
+      return res.refs;
+    } catch {
+      return [];
+    }
+  }, [rpc, projectId]);
+
+  const handleCheckoutRef = useCallback(
+    async (ref: GitRefItem): Promise<boolean> => {
+      if (!projectId || ref.isCurrent) return true;
+      if (ref.isWorktree) {
+        toast.message(`“${ref.name}” is checked out in another worktree`, {
+          description: ref.worktreePath ?? undefined,
+        });
+        return false;
+      }
+      try {
+        const res = await rpc.call("checkoutGitRef", {
+          projectId,
+          name: ref.name,
+          isRemote: ref.isRemote,
+        });
+        toast.success(`Switched to ${res.branch}`);
+        void fetchProjectDetails(true);
+        return true;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : `Could not switch to ${ref.name}`);
+        return false;
+      }
+    },
+    [rpc, projectId, fetchProjectDetails],
+  );
+
+  const handleCommit = useCallback(
+    async (message: string, push: boolean) => {
+      if (!projectId) return false;
+      try {
+        const shownPaths = gitDetails?.files.map((f) => f.path);
+        const res = await rpc.call("gitCommit", {
+          projectId,
+          message,
+          push,
+          ...(shownPaths && shownPaths.length > 0 ? { paths: shownPaths } : {}),
+        });
+        if (push && res.committed && !res.pushed) toast.error(res.summary);
+        else toast.success(res.summary);
+        void fetchProjectDetails(true);
+        return res.committed;
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Git commit failed");
+        return false;
+      }
+    },
+    [rpc, projectId, gitDetails?.files, fetchProjectDetails],
+  );
+
+  const handleOpenChangedFile = useCallback(
+    (relPath: string) => {
+      const root = gitDetails?.repoRoot ?? workspacePath;
+      if (localHost?.id && root) {
+        navigate.experimental_openFilePreview({
+          target: { kind: "host", hostId: localHost.id, path: `${root.replace(/\/+$/u, "")}/${relPath}` },
+          location: null,
+        });
+      }
+    },
+    [gitDetails?.repoRoot, workspacePath, localHost?.id, navigate],
+  );
+
+  if (!showThreadDetailsCard) return null;
+
+  const cardBody = (
+    <ThreadDetailsCardBody
+      key={projectId ?? "__no_project__"}
+      thread={null}
+      projectIsPersonal={projectId === null}
+      hostMeta={hostMeta}
+      workspacePath={workspacePath}
+      preferredTarget={preferredTarget}
+      gitDetails={gitDetails}
+      gitLoading={gitLoading}
+      pullRequest={null}
+      allIssues={EMPTY_ISSUES}
+      projectScripts={projectScripts}
+      childAgents={EMPTY_CHILDREN}
+      parentThread={null}
+      inspectedSubagentId={null}
+      failedChildCount={0}
+      workingChildCount={0}
+      inputChildCount={0}
+      onOpenIn={handleOpenIn}
+      onCopyText={handleCopyText}
+      onRefreshGit={() => void fetchProjectDetails(true)}
+      onListRefs={handleListRefs}
+      onCheckoutRef={handleCheckoutRef}
+      onCommit={handleCommit}
+      onOpenChangedFile={handleOpenChangedFile}
+      onOpenUrl={(url) => navigate.openUrl(url)}
+      onAddScript={
+        projectId
+          ? async (name, command) => {
+              const created = await store.addProjectScript({ projectId, name, command });
+              return created !== null;
+            }
+          : undefined
+      }
+      onDeleteScript={projectId ? (id) => store.deleteProjectScript(id, projectId) : undefined}
+    />
+  );
+
+  if (mode === "inline") {
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() =>
+            setInlineOpen((prev) => {
+              const next = !prev;
+              writeStoredInlineOpen(next);
+              return next;
+            })
+          }
+          aria-label="Thread details"
+          aria-pressed={inlineOpen}
+          title={inlineOpen ? "Hide thread details" : "Show thread details"}
+          className={cn(
+            "absolute right-3 top-3 z-20 inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-md border text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            inlineOpen
+              ? "border-border bg-accent text-foreground shadow-2xs"
+              : "border-transparent text-muted-foreground hover:bg-accent hover:text-foreground",
+          )}
+        >
+          <SquareMenuIcon className="size-3.5" />
+        </button>
+
+        {inlineOpen ? (
+          <aside
+            aria-label="Thread details"
+            className="absolute right-3 top-12 z-20 overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground shadow-2xl backdrop-blur-md"
+            style={{ width: CARD_WIDTH, maxHeight: "calc(100% - 64px)" }}
+          >
+            <div className="max-h-full overflow-y-auto">{cardBody}</div>
+          </aside>
+        ) : null}
+      </>
+    );
+  }
+
+  return (
+    <div className="absolute right-3 top-3 z-20">
+      <PopoverPrimitive.Root open={popoverOpen} onOpenChange={setPopoverOpen}>
+        <PopoverPrimitive.Trigger asChild>
+          <button
+            type="button"
+            aria-label="Thread details"
+            className={cn(
+              "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              popoverOpen
+                ? "border-border bg-accent text-foreground"
+                : "border-border/75 bg-card/80 text-foreground/85 hover:bg-accent hover:text-foreground",
+            )}
+          >
+            <SquareMenuIcon className="size-3.5 shrink-0" />
+            <span>Thread details</span>
+          </button>
+        </PopoverPrimitive.Trigger>
+        <PopoverPrimitive.Portal>
+          <PopoverPrimitive.Content
+            {...portalScopeProps}
+            side="bottom"
+            align="end"
+            sideOffset={8}
+            collisionPadding={12}
+            className="z-50 overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground shadow-2xl backdrop-blur-md outline-none"
+            style={{ width: CARD_WIDTH, maxHeight: "min(calc(100dvh - 6rem), 680px)" }}
+          >
+            <div className="max-h-[min(calc(100dvh-6rem),680px)] overflow-y-auto">{cardBody}</div>
+          </PopoverPrimitive.Content>
+        </PopoverPrimitive.Portal>
+      </PopoverPrimitive.Root>
+    </div>
   );
 }

@@ -100,6 +100,10 @@ export interface GitChangedFile {
 export interface ThreadGitDetails {
   isGitRepo: boolean;
   repoRoot: string | null;
+  workspacePath: string | null;
+  hostName: string | null;
+  hostKind: HostMachineKind | null;
+  isLocal: boolean;
   branch: string | null;
   upstream: string | null;
   ahead: number;
@@ -110,6 +114,24 @@ export interface ThreadGitDetails {
   hasStagedChanges: boolean;
   files: readonly GitChangedFile[];
   checkedAt: number;
+}
+
+export interface SubagentTranscriptMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  createdAt: number;
+}
+
+export interface SubagentTranscript {
+  id: string;
+  title: string;
+  status: string;
+  runtimeStatus: string;
+  providerId: string;
+  model: string | null;
+  error: string | null;
+  messages: readonly SubagentTranscriptMessage[];
 }
 
 export type OpenInAppTarget = "vscode" | "cursor" | "finder" | "terminal";
@@ -359,6 +381,10 @@ export function parseGitDetailsOutput(params: {
   return {
     isGitRepo: true,
     repoRoot: params.repoRoot ?? null,
+    workspacePath: params.repoRoot ?? null,
+    hostName: null,
+    hostKind: null,
+    isLocal: true,
     branch,
     upstream,
     ahead,

@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import {
   experimental_useSidebarThreadPullRequest as useSidebarThreadPullRequest,
   experimental_useSidebarThreads as useSidebarThreads,
+  useRoomContext,
   useRoomNavigate,
   useRpc,
   useSdk,
@@ -17,6 +18,7 @@ import {
 import { cn } from "@/lib/utils";
 import { usePortalScopeProps } from "../lib/portal-scope";
 import type { t3InboxRpcContract } from "../server";
+import { useActiveDraftId } from "./draft-store";
 import { isThreadWorking, parentOf, threadDisplayTitle } from "./inbox-model";
 import { IssueDialog, IssueStateIcon } from "./IssueDialog";
 import {
@@ -200,6 +202,28 @@ function isCloudroomRightPanelOpen(headerEl: HTMLElement | null): boolean {
   return false;
 }
 
+function isElementVisiblyUncovered(el: HTMLElement, rect: DOMRect): boolean {
+  if (!el.isConnected || el.offsetParent === null) return false;
+  if (!isRectInViewport(rect)) return false;
+  if (el.closest("[hidden], [aria-hidden='true'], [inert]")) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+    return false;
+  }
+  // Check that another stacked route/panel (like the New Thread compose panel or Settings)
+  // is not covering this cached background thread pane.
+  const probeX = Math.min(window.innerWidth - 2, Math.max(2, rect.left + rect.width * 0.5));
+  const probeY = Math.min(window.innerHeight - 2, Math.max(2, rect.top + rect.height * 0.5));
+  const topHit = document.elementFromPoint(probeX, probeY);
+  if (topHit && !el.contains(topHit) && !topHit.contains(el)) {
+    // Allow our own portaled controls/popovers if they happen to sit over the probe point.
+    if (!topHit.closest("[data-room-portaled-overlay]")) {
+      return false;
+    }
+  }
+  return true;
+}
+
 interface FloatingPlacement {
   top: number;
   right: number;
@@ -212,6 +236,7 @@ function useThreadPanePlacement(
   anchorEl: HTMLElement | null,
   enabled: boolean,
   isCompactViewport: boolean,
+  routeKey: string,
 ): FloatingPlacement {
   const [placement, setPlacement] = useState<FloatingPlacement>({
     top: 56,
@@ -255,6 +280,12 @@ function useThreadPanePlacement(
       suppressSideChatButton();
 
       const headerRect = headerEl.getBoundingClientRect();
+      const paneVisible = isElementVisiblyUncovered(headerEl, headerRect);
+      if (!paneVisible) {
+        setPlacement((prev) => (prev.canFloatInline ? { ...prev, canFloatInline: false } : prev));
+        return;
+      }
+
       const paneRect = paneEl ? paneEl.getBoundingClientRect() : headerRect;
       const paneWrapsTimeline = paneRect.height > headerRect.height + 80;
       const paneWidth = headerRect.width;
@@ -311,6 +342,9 @@ function useThreadPanePlacement(
     ro.observe(headerEl);
     if (paneEl) ro.observe(paneEl);
 
+    const io = new IntersectionObserver(scheduleMeasure, { threshold: [0, 0.5, 1] });
+    io.observe(headerEl);
+
     // Observe ONLY the thread header (zero callbacks while chat messages stream!).
     const mo = new MutationObserver(scheduleMeasure);
     mo.observe(headerEl, {
@@ -327,11 +361,12 @@ function useThreadPanePlacement(
     };
     const handleClick = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
-      if (!target?.closest("button, [role='tab'], [role='menuitem']")) return;
+      if (!target?.closest("button, a, [role='tab'], [role='menuitem']")) return;
       scheduleDelayedCheck();
     };
 
     window.addEventListener("resize", scheduleMeasure);
+    window.addEventListener("popstate", scheduleDelayedCheck);
     document.addEventListener("click", handleClick, { capture: true });
     window.addEventListener("keydown", handleKeyDown, { capture: true });
 
@@ -340,8 +375,10 @@ function useThreadPanePlacement(
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (interactionTimerId !== null) window.clearTimeout(interactionTimerId);
       ro.disconnect();
+      io.disconnect();
       mo.disconnect();
       window.removeEventListener("resize", scheduleMeasure);
+      window.removeEventListener("popstate", scheduleDelayedCheck);
       document.removeEventListener("click", handleClick, { capture: true });
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
       for (const [btn, prevDisplay] of hiddenSideChatButtons.entries()) {
@@ -349,7 +386,7 @@ function useThreadPanePlacement(
       }
       hiddenSideChatButtons.clear();
     };
-  }, [anchorEl, enabled, isCompactViewport]);
+  }, [anchorEl, enabled, isCompactViewport, routeKey]);
 
   return placement;
 }
@@ -402,13 +439,21 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
   const { threads, projects } = useSidebarThreads();
   const { pullRequest } = useSidebarThreadPullRequest(threadId);
   const { values: settingsValues } = useSettings();
+  const roomContext = useRoomContext();
+  const activeComposeDraftId = useActiveDraftId();
   const store = useT3InboxStore();
   const rpc = useRpc<typeof t3InboxRpcContract>();
   const sdk = useSdk();
   const navigate = useRoomNavigate();
   const portalScopeProps = usePortalScopeProps();
 
-  const showThreadDetailsCard = settingsValues?.showThreadDetailsCard !== false;
+  // Cloudroom keeps prior thread panes mounted in the background when navigating to
+  // New Thread (/plugins/t3-inbox/compose/...), Settings, or another thread!
+  // Immediately suppress all document.body portals whenever this thread is NOT on an active thread view.
+  const isOnActiveThreadRoute =
+    activeComposeDraftId === null && roomContext.threadId !== null;
+  const showThreadDetailsCard =
+    settingsValues?.showThreadDetailsCard !== false && isOnActiveThreadRoute;
 
   const [anchorEl, setAnchorEl] = useState<HTMLButtonElement | null>(null);
   const [inlineOpen, setInlineOpen] = useState<boolean>(readStoredInlineOpen);
@@ -417,12 +462,18 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
   const [issueDialogOpen, setIssueDialogOpen] = useState(false);
   const [inspectedSubagentId, setInspectedSubagentId] = useState<string | null>(null);
 
-  // Close inspected subagent side popup when switching main threads.
+  // Close inspected subagent side popup & popover whenever switching threads or leaving the thread route!
   useEffect(() => {
     setInspectedSubagentId(null);
-  }, [threadId]);
+    setPopoverOpen(false);
+  }, [threadId, isOnActiveThreadRoute, roomContext.threadId]);
 
-  const placement = useThreadPanePlacement(anchorEl, showThreadDetailsCard, isCompactViewport);
+  const placement = useThreadPanePlacement(
+    anchorEl,
+    showThreadDetailsCard,
+    isCompactViewport,
+    `${roomContext.threadId ?? "none"}:${activeComposeDraftId ?? "none"}`,
+  );
   const mode = placement.canFloatInline ? "inline" : "popover";
 
   // Close popover automatically when transitioning back into inline floating mode (exact T3 rule).
@@ -907,8 +958,8 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
         </PopoverPrimitive.Portal>
       </PopoverPrimitive.Root>
 
-      {/* Inline floating card — rendered ONLY when pane >= 1140px AND right side panel is closed */}
-      {mode === "inline" && inlineOpen && typeof document !== "undefined"
+      {/* Inline floating card — rendered ONLY when on an active thread route, pane >= 1140px, and right panel closed */}
+      {isOnActiveThreadRoute && mode === "inline" && inlineOpen && typeof document !== "undefined"
         ? createPortal(
             <aside
               {...portalScopeProps}
@@ -931,7 +982,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
           )
         : null}
 
-      {inspectedSubagentId ? (
+      {isOnActiveThreadRoute && inspectedSubagentId ? (
         <SubagentSidePopup
           subagentId={inspectedSubagentId}
           top={mode === "inline" ? placement.top : 56}

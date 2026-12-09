@@ -55,7 +55,7 @@ const migrations = [
 ];
 
 const colorSchema = z.enum(PROJECT_ICON_COLOR_VALUES);
-const iconKindSchema = z.enum(["auto", "emoji", "icon", "monogram"]);
+const iconKindSchema = z.enum(["auto", "emoji", "icon", "monogram", "image"]);
 const issueStateSchema = z.enum(["open", "in_progress", "done", "closed"]);
 const issueTrackerSchema = z.enum(["github", "linear", "jira", "custom"]);
 
@@ -185,7 +185,7 @@ export const t3InboxRpcContract = defineRpcContract({
       .object({
         projectId: z.string().trim().min(1),
         kind: iconKindSchema,
-        value: z.string().max(64),
+        value: z.string().max(300_000),
         color: colorSchema.nullable(),
       })
       .strict(),
@@ -965,6 +965,13 @@ export default async function plugin(room: RoomPluginApi) {
     },
 
     async setProjectIcon({ projectId, kind, value, color }) {
+      if (kind === "image") {
+        if (!/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i.test(value)) {
+          throw new Error("Project image icon must be a valid image data URL.");
+        }
+      } else if (value.length > 64) {
+        throw new Error("Project icon value is too long.");
+      }
       const now = Date.now();
       db.prepare(
         `INSERT INTO project_icons (project_id, kind, value, color, updated_at)

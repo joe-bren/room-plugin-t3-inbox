@@ -23,7 +23,7 @@ export const PROJECT_ICON_COLOR_VALUES = [
 
 export type ProjectIconColor = (typeof PROJECT_ICON_COLOR_VALUES)[number];
 
-export type ProjectIconKind = "auto" | "emoji" | "icon" | "monogram";
+export type ProjectIconKind = "auto" | "emoji" | "icon" | "monogram" | "image";
 
 export interface ProjectIconConfig {
   projectId: string;

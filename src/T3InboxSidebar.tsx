@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as SelectPrimitive from "@radix-ui/react-select";
 import {
   experimental_useProviders as useProviders,
@@ -10,9 +10,15 @@ import {
   type PluginThreadListProps,
 } from "@cloudroom-dev/plugin-sdk/app";
 import { cn } from "@/lib/utils";
-import { CheckIcon, ChevronDownIcon, FolderPlusIcon, PlusIcon } from "./lucide-icons";
+import { usePortalScopeProps } from "../lib/portal-scope";
+import { CheckIcon, ChevronDownIcon, FolderPlusIcon, PlusIcon, SquarePenIcon } from "./lucide-icons";
 import { AddProjectDialog } from "./AddProjectDialog";
-import { useDraftStore } from "./draft-store";
+import {
+  generateDraftId,
+  parkComposeDraft,
+  parkNativeRootDraftOnLeave,
+  useDraftStore,
+} from "./draft-store";
 import {
   childrenOf,
   partitionT3Inbox,
@@ -29,10 +35,15 @@ import { useT3InboxStore } from "./use-t3-inbox-store";
 const ALL_PROJECTS = "__all__";
 const ADD_PROJECT_ITEM = "__add_project__";
 
-// Simple event bus so Command Palette "Add project (T3)" opens the sidebar's dialog.
+// Event buses so Command Palette entries can trigger sidebar actions.
 const addProjectListeners = new Set<() => void>();
 export function triggerOpenAddProjectDialog() {
   for (const listener of addProjectListeners) listener();
+}
+
+const newBlankDraftListeners = new Set<() => void>();
+export function triggerOpenNewBlankDraft() {
+  for (const listener of newBlankDraftListeners) listener();
 }
 
 /**
@@ -71,6 +82,15 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const [issueThreadId, setIssueThreadId] = useState<string | null>(null);
   const [iconProjectId, setIconProjectId] = useState<string | null>(null);
 
+  const openFreshBlankDraft = useCallback(() => {
+    if (draftState.activeDraftId) {
+      parkComposeDraft(draftState.activeDraftId);
+    }
+    const freshId = generateDraftId();
+    navigate.toPluginPanel("compose", { subPath: freshId });
+    onNavigate();
+  }, [draftState.activeDraftId, navigate, onNavigate]);
+
   useEffect(() => {
     const open = () => setAddProjectOpen(true);
     addProjectListeners.add(open);
@@ -78,6 +98,22 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
       addProjectListeners.delete(open);
     };
   }, []);
+
+  useEffect(() => {
+    newBlankDraftListeners.add(openFreshBlankDraft);
+    return () => {
+      newBlankDraftListeners.delete(openFreshBlankDraft);
+    };
+  }, [openFreshBlankDraft]);
+
+  // Park any draft typed on Cloudroom's native `/` compose screen when navigating to a thread.
+  const prevActiveThreadIdRef = useRef<string | null>(activeThreadId);
+  useEffect(() => {
+    if (prevActiveThreadIdRef.current === null && activeThreadId !== null) {
+      parkNativeRootDraftOnLeave();
+    }
+    prevActiveThreadIdRef.current = activeThreadId;
+  }, [activeThreadId]);
 
   const projectsById = useMemo(
     () => new Map(projects.map((project) => [project.id, project])),
@@ -129,10 +165,11 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   const visibleDrafts = useMemo(() => {
     const drafts = Object.values(draftState.newThreadDrafts).filter((draft) => {
       if (scopedProjectId !== null && draft.projectId !== scopedProjectId) return false;
-      return draft.text.trim().length > 0 || draft.attachmentCount > 0;
+      const hasContent = draft.text.trim().length > 0 || draft.attachmentCount > 0;
+      return hasContent && (draft.listed || draft.id !== draftState.activeDraftId);
     });
     return drafts.sort((a, b) => b.updatedAt - a.updatedAt);
-  }, [draftState.newThreadDrafts, scopedProjectId]);
+  }, [draftState.newThreadDrafts, draftState.activeDraftId, scopedProjectId]);
 
   const advanceIfActive = useCallback(
     (parkedThreadId: string) => {
@@ -246,8 +283,8 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   };
 
   return (
-    <div className="flex h-full min-h-full flex-1 flex-col">
-      {/* STICKY TOP: All Projects scope selector + T3 Add Project (+) button + unread badge */}
+    <div className="flex h-full min-h-0 flex-1 flex-col">
+      {/* STICKY TOP: All Projects scope selector + T3 New Blank Thread + T3 Add Project (+) */}
       <div className="sticky top-0 z-10 flex shrink-0 items-center gap-1 bg-sidebar px-2 pb-1.5 pt-0.5">
         <ProjectScopeSelect
           value={scope}
@@ -270,6 +307,15 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
             {partitioned.unreadCount}
           </span>
         ) : null}
+        <button
+          type="button"
+          aria-label="New thread (T3 blank draft)"
+          title="New thread (T3)"
+          onClick={openFreshBlankDraft}
+          className="inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+        >
+          <SquarePenIcon className="size-3.5" />
+        </button>
         <button
           type="button"
           aria-label="Add project"
@@ -323,7 +369,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
 
       {/* STICKY BOTTOM: Working, Snoozed, and Settled anchored at the very bottom (above Archived) */}
       {hasBottomShelves ? (
-        <div className="sticky bottom-0 z-10 mt-auto shrink-0 border-t border-sidebar-border/70 bg-sidebar px-1.5 py-1">
+        <div className="sticky bottom-0 z-10 mt-auto max-h-[45%] shrink-0 overflow-y-auto border-t border-sidebar-border/70 bg-sidebar px-1.5 py-1">
           {/* Working (collapsible) */}
           {partitioned.working.length > 0 ? (
             <section aria-label="Working">
@@ -456,8 +502,16 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
           open
           hosts={store.hosts}
           defaultProjectsRoot={store.defaultProjectsRoot}
+          skipDefaultNavigate
           onClose={() => setAddProjectOpen(false)}
-          onCreated={() => {
+          onCreated={({ projectId }) => {
+            try {
+              window.localStorage.setItem("room-plugin-t3-inbox:last-compose-project", projectId);
+            } catch {
+              // Ignore storage errors.
+            }
+            setScope(projectId);
+            navigate.toPluginPanel("compose", { subPath: generateDraftId() });
             onNavigate();
           }}
           onSetProjectIcon={store.setProjectIcon}
@@ -567,6 +621,7 @@ function ProjectScopeSelect({
   faviconsByProjectId: ReturnType<typeof useT3InboxStore>["faviconsByProjectId"];
   onChange: (value: string) => void;
 }) {
+  const portalScopeProps = usePortalScopeProps();
   const activeProject = value === ALL_PROJECTS ? null : projects.find((p) => p.id === value) ?? null;
 
   return (
@@ -590,6 +645,7 @@ function ProjectScopeSelect({
       </SelectPrimitive.Trigger>
       <SelectPrimitive.Portal>
         <SelectPrimitive.Content
+          {...portalScopeProps}
           position="popper"
           sideOffset={4}
           className="z-50 max-h-80 min-w-[var(--radix-select-trigger-width)] overflow-hidden rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
@@ -612,7 +668,7 @@ function ProjectScopeSelect({
             <SelectPrimitive.Separator className="my-1 h-px bg-border" />
             <SelectPrimitive.Item
               value={ADD_PROJECT_ITEM}
-              className="relative flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-primary outline-none select-none focus:bg-accent focus:text-accent-foreground"
+              className="relative flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-primary outline-none select-none transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
             >
               <FolderPlusIcon className="size-3.5 shrink-0" />
               <SelectPrimitive.ItemText>Add project…</SelectPrimitive.ItemText>
@@ -628,7 +684,7 @@ function ScopeItem({ value, children }: { value: string; children: ReactNode }) 
   return (
     <SelectPrimitive.Item
       value={value}
-      className="relative flex cursor-pointer items-center gap-2 rounded-md py-1.5 pl-2 pr-7 text-xs outline-none select-none focus:bg-accent focus:text-accent-foreground"
+      className="relative flex cursor-pointer items-center gap-2 rounded-md py-1.5 pl-2 pr-7 text-xs outline-none select-none transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
     >
       <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
       <SelectPrimitive.ItemIndicator className="absolute right-2 inline-flex items-center">

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { useRoomNavigate, useRpc, useSdk } from "@cloudroom-dev/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
@@ -94,16 +94,18 @@ export function AddProjectDialog({
   onClose,
   onCreated,
   onSetProjectIcon,
+  skipDefaultNavigate,
 }: {
   open: boolean;
   hosts: readonly HostSummary[];
   defaultProjectsRoot: string;
   onClose: () => void;
   onCreated: (project: { projectId: string; name: string }) => void;
-  onSetProjectIcon: (
+  onSetProjectIcon?: (
     projectId: string,
     next: { kind: ProjectIconKind; value: string; color: ProjectIconColor | null },
   ) => void;
+  skipDefaultNavigate?: boolean;
 }) {
   const rpc = useRpc<typeof t3InboxRpcContract>();
   const sdk = useSdk();
@@ -132,12 +134,15 @@ export function AddProjectDialog({
 
   // --- Mode 2: Local Folder Browser ---
   const [browsePath, setBrowsePath] = useState(defaultProjectsRoot);
+  const [pathInput, setPathInput] = useState(defaultProjectsRoot);
   const [browseSearch, setBrowseSearch] = useState("");
+  const [debouncedBrowseSearch, setDebouncedBrowseSearch] = useState("");
   const [browseParent, setBrowseParent] = useState<string | null>(null);
   const [browseEntries, setBrowseEntries] = useState<DirectoryEntry[]>([]);
   const [browseLoading, setBrowseLoading] = useState(false);
   const [browseError, setBrowseError] = useState<string | null>(null);
   const [browseCurrentProjectId, setBrowseCurrentProjectId] = useState<string | undefined>(undefined);
+  const didSeedDefaultRootRef = useRef(false);
 
   // --- Mode 3: Clone Git URL / GitHub ---
   const [repoUrl, setRepoUrl] = useState("");
@@ -151,13 +156,18 @@ export function AddProjectDialog({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (defaultProjectsRoot && !newParentDir) {
-      setNewParentDir(defaultProjectsRoot);
+    if (defaultProjectsRoot && !didSeedDefaultRootRef.current) {
+      didSeedDefaultRootRef.current = true;
+      setNewParentDir((prev) => prev || defaultProjectsRoot);
+      setBrowsePath((prev) => prev || defaultProjectsRoot);
+      setPathInput((prev) => prev || defaultProjectsRoot);
     }
-    if (defaultProjectsRoot && !browsePath) {
-      setBrowsePath(defaultProjectsRoot);
-    }
-  }, [defaultProjectsRoot, newParentDir, browsePath]);
+  }, [defaultProjectsRoot]);
+
+  useEffect(() => {
+    const id = setTimeout(() => setDebouncedBrowseSearch(browseSearch), 200);
+    return () => clearTimeout(id);
+  }, [browseSearch]);
 
   // Fetch directory entries when Local Folder mode is active.
   useEffect(() => {
@@ -169,11 +179,12 @@ export function AddProjectDialog({
       .directory({
         hostId: effectiveHostId,
         ...(browsePath ? { path: browsePath } : {}),
-        ...(browseSearch.trim() ? { search: browseSearch.trim() } : {}),
+        ...(debouncedBrowseSearch.trim() ? { search: debouncedBrowseSearch.trim() } : {}),
       })
       .then((res) => {
         if (cancelled) return;
         setBrowsePath(res.directory);
+        setPathInput(res.directory);
         setBrowseParent(res.parent);
         setBrowseCurrentProjectId(res.projectId);
         const dirs = res.entries
@@ -195,7 +206,7 @@ export function AddProjectDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, mode, effectiveHostId, browsePath, browseSearch, sdk]);
+  }, [open, mode, effectiveHostId, browsePath, debouncedBrowseSearch, sdk]);
 
   // Fetch user's GitHub repos when Clone mode is opened.
   useEffect(() => {
@@ -245,13 +256,15 @@ export function AddProjectDialog({
   }, [cloneDestOverride, repoUrl, defaultProjectsRoot]);
 
   const finishSuccess = (projectId: string, name: string) => {
-    if (pickedEmoji) {
+    if (pickedEmoji && onSetProjectIcon) {
       onSetProjectIcon(projectId, { kind: "emoji", value: pickedEmoji, color: null });
     }
     toast.success(`Added project “${name}”`);
     onCreated({ projectId, name });
     onClose();
-    navigate.toCompose({ projectId, focusPrompt: true });
+    if (!skipDefaultNavigate) {
+      navigate.toCompose({ projectId, focusPrompt: true });
+    }
   };
 
   const handleCreateNew = async (e: FormEvent) => {
@@ -353,7 +366,15 @@ export function AddProjectDialog({
             <span className="shrink-0 font-medium text-muted-foreground">Machine</span>
             <select
               value={effectiveHostId}
-              onChange={(e) => setHostId(e.target.value)}
+              onChange={(e) => {
+                setHostId(e.target.value);
+                setBrowsePath("");
+                setPathInput("");
+                setBrowseSearch("");
+                setDebouncedBrowseSearch("");
+                setBrowseEntries([]);
+                setBrowseError(null);
+              }}
               className="h-8 flex-1 rounded-md border border-input bg-background px-2 text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {selectableHosts.map((h) => (
@@ -544,8 +565,19 @@ export function AddProjectDialog({
                 <ArrowUpIcon className="size-3.5" />
               </Button>
               <Input
-                value={browsePath}
-                onChange={(e) => setBrowsePath(e.target.value)}
+                value={pathInput}
+                onChange={(e) => setPathInput(e.target.value)}
+                onBlur={() => {
+                  const trimmed = pathInput.trim();
+                  if (trimmed && trimmed !== browsePath) setBrowsePath(trimmed);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    const trimmed = pathInput.trim();
+                    if (trimmed) setBrowsePath(trimmed);
+                  }
+                }}
                 placeholder="/Users/..."
                 className="h-8 flex-1 font-mono text-xs"
               />

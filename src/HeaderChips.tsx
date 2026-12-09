@@ -7,6 +7,7 @@ import {
   type PluginThreadHeaderActionProps,
 } from "@cloudroom-dev/plugin-sdk/app";
 import { cn } from "@/lib/utils";
+import { usePortalScopeProps } from "../lib/portal-scope";
 import { BotIcon, ChevronLeftIcon, CircleAlertIcon, CircleCheckIcon, CircleDashedIcon, MessageCircleQuestionIcon } from "./lucide-icons";
 import { childrenOf, isThreadWorking, parentOf, threadDisplayTitle } from "./inbox-model";
 
@@ -39,6 +40,7 @@ export function ChildThreadsChip({ threadId, isCompactViewport }: PluginThreadHe
   const { threads } = useSidebarThreads();
   const navigate = useRoomNavigate();
   const [open, setOpen] = useState(false);
+  const portalScopeProps = usePortalScopeProps();
 
   const children = childrenOf(threads, threadId);
   if (children.length === 0) return null;
@@ -82,9 +84,11 @@ export function ChildThreadsChip({ threadId, isCompactViewport }: PluginThreadHe
       </PopoverPrimitive.Trigger>
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
+          {...portalScopeProps}
           side="bottom"
           align="end"
           sideOffset={6}
+          onContextMenu={(e) => e.stopPropagation()}
           className="z-50 w-72 rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-lg outline-none"
         >
           <div className="flex items-center justify-between px-2 py-1 text-xs font-medium text-muted-foreground">

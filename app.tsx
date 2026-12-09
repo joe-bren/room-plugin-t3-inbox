@@ -1,20 +1,36 @@
-// room-plugin-t3-inbox frontend entry — 1-to-1 T3 Code Inbox Sidebar for Cloudroom.
+// room-plugin-t3-inbox frontend entry — 1-to-1 T3 Code Inbox Sidebar & Compose Page for Cloudroom.
 import { definePluginApp } from "@cloudroom-dev/plugin-sdk/app";
 import { DraftObserverBanner } from "./src/DraftObserver";
 import { ChildThreadsChip, ParentThreadChip } from "./src/HeaderChips";
 import { ProjectIconsSettingsSection } from "./src/SettingsSection";
-import { T3InboxSidebar, triggerOpenAddProjectDialog } from "./src/T3InboxSidebar";
+import { T3ComposePage } from "./src/T3ComposePage";
+import {
+  T3InboxSidebar,
+  triggerOpenAddProjectDialog,
+  triggerOpenNewBlankDraft,
+} from "./src/T3InboxSidebar";
 
 export default definePluginApp((app) => {
   app.slots.experimental_threadList({
     id: "t3-inbox",
     title: "T3 Inbox",
     description:
-      "T3 Code inbox sidebar: project icons/emojis, multi-draft yellow cards, sticky Working/Snoozed/Settled bottom shelves, PR-merge auto-settle, full T3 right-click menu, and T3 project creation.",
+      "T3 Code inbox sidebar: project icons/images/emojis, multi-draft yellow cards, sticky Working/Snoozed/Settled bottom shelves, PR-merge auto-settle, full T3 right-click menu, and T3 project creation.",
     component: T3InboxSidebar,
   });
 
-  // Invisible composer observer capturing multiple independent unfinished new-thread drafts.
+  // 1-to-1 T3 New Thread compose page with "What should we work on in [Project]?",
+  // inline project / "No project" picker, per-draft isolated draftKey, and full Cloudroom composer.
+  app.slots.navPanel({
+    id: "compose",
+    title: "T3 New thread",
+    icon: "SquarePen",
+    path: "compose",
+    component: T3ComposePage,
+  });
+
+  // Invisible composer observer syncing T3 Compose drafts, native `/` compose drafts,
+  // and existing-thread unsent draft indicators & off-screen discard handles.
   app.composer.customize({
     id: "t3-draft-tracker",
     scopes: ["new-thread", "thread"],
@@ -27,7 +43,15 @@ export default definePluginApp((app) => {
     ],
   });
 
-  // Command palette entry for T3-style Add Project flow.
+  // Command palette entries for T3 New Thread & T3 Add Project.
+  app.commands.register({
+    id: "new-blank-draft",
+    title: "New thread (T3 blank draft)",
+    run: () => {
+      triggerOpenNewBlankDraft();
+    },
+  });
+
   app.commands.register({
     id: "add-project",
     title: "Add project (T3)",
@@ -53,7 +77,7 @@ export default definePluginApp((app) => {
   app.slots.settingsSection({
     id: "project-icons",
     title: "Project icons & logos",
-    description: "Assign custom emojis, icons, monograms, or auto-detected repo favicons.",
+    description: "Assign uploaded images, emojis, icons, monograms, or auto-detected repo favicons.",
     component: ProjectIconsSettingsSection,
   });
 });

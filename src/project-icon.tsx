@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -160,6 +160,22 @@ export function ProjectMark({
   className?: string;
 }) {
   const [imgFailed, setImgFailed] = useState(false);
+  const imgSrc = iconConfig?.kind === "image" ? iconConfig.value : faviconDataUrl ?? "";
+  useEffect(() => {
+    setImgFailed(false);
+  }, [imgSrc]);
+
+  if (iconConfig?.kind === "image" && iconConfig.value.startsWith("data:image/") && !imgFailed) {
+    return (
+      <img
+        src={iconConfig.value}
+        alt=""
+        aria-hidden="true"
+        onError={() => setImgFailed(true)}
+        className={cn("size-4 shrink-0 rounded-[25%] object-cover", className)}
+      />
+    );
+  }
 
   if (iconConfig?.kind === "emoji" && iconConfig.value.trim()) {
     return (
@@ -229,6 +245,50 @@ export function ProjectMark({
   return <FolderCodeIcon aria-hidden="true" className={cn("size-4 shrink-0 text-muted-foreground", className)} />;
 }
 
+async function resizeImageFileToDataUrl(file: File): Promise<string> {
+  if (!file.type.startsWith("image/")) {
+    throw new Error("Please select an image file (PNG, JPG, WebP, SVG, or GIF).");
+  }
+  if (file.type === "image/svg+xml" && file.size <= 48_000) {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result ?? ""));
+      reader.onerror = () => reject(new Error("Could not read image file."));
+      reader.readAsDataURL(file);
+    });
+  }
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("Could not decode image file."));
+      el.src = objectUrl;
+    });
+    const size = 128;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas context unavailable.");
+    const sw = img.naturalWidth || size;
+    const sh = img.naturalHeight || size;
+    const cropSize = Math.min(sw, sh);
+    const sx = (sw - cropSize) / 2;
+    const sy = (sh - cropSize) / 2;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(img, sx, sy, cropSize, cropSize, 0, 0, size, size);
+    const webp = canvas.toDataURL("image/webp", 0.9);
+    if (webp.startsWith("data:image/webp") && webp.length < 240_000) {
+      return webp;
+    }
+    return canvas.toDataURL("image/png");
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
 export function ProjectIconPickerDialog({
   open,
   projectName,
@@ -247,9 +307,7 @@ export function ProjectIconPickerDialog({
   onReset: () => void;
 }) {
   const defaultColor = currentConfig?.color ?? deriveProjectColor(projectName);
-  const [tab, setTab] = useState<"auto" | "emoji" | "icon" | "monogram">(
-    currentConfig?.kind ?? "auto",
-  );
+  const [tab, setTab] = useState<ProjectIconKind>(currentConfig?.kind ?? "auto");
   const [emoji, setEmoji] = useState(
     currentConfig?.kind === "emoji" ? currentConfig.value : "🚀",
   );
@@ -259,18 +317,74 @@ export function ProjectIconPickerDialog({
   const [monogram, setMonogram] = useState(
     currentConfig?.kind === "monogram" ? currentConfig.value : deriveProjectMonogram(projectName),
   );
+  const [imageDataUrl, setImageDataUrl] = useState(
+    currentConfig?.kind === "image" ? currentConfig.value : "",
+  );
+  const [imageError, setImageError] = useState<string | null>(null);
+  const [draggingFile, setDraggingFile] = useState(false);
   const [color, setColor] = useState<ProjectIconColor>(defaultColor);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setTab(currentConfig?.kind ?? "auto");
+    setEmoji(currentConfig?.kind === "emoji" ? currentConfig.value : "🚀");
+    setIconId(currentConfig?.kind === "icon" ? currentConfig.value : "folder-code");
+    setMonogram(
+      currentConfig?.kind === "monogram" ? currentConfig.value : deriveProjectMonogram(projectName),
+    );
+    setImageDataUrl(currentConfig?.kind === "image" ? currentConfig.value : "");
+    setColor(currentConfig?.color ?? deriveProjectColor(projectName));
+    setImageError(null);
+  }, [open, currentConfig, projectName]);
+
+  const handleImageFile = async (file: File | null | undefined) => {
+    if (!file) return;
+    setImageError(null);
+    try {
+      const dataUrl = await resizeImageFileToDataUrl(file);
+      setImageDataUrl(dataUrl);
+      setTab("image");
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : "Could not process image.");
+    }
+  };
+
+  const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    void handleImageFile(file);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setDraggingFile(false);
+    const file = event.dataTransfer.files?.[0];
+    void handleImageFile(file);
+  };
 
   const previewConfig: ProjectIconConfig | null =
     tab === "auto"
       ? null
-      : {
-          projectId: "preview",
-          kind: tab,
-          value: tab === "emoji" ? emoji : tab === "icon" ? iconId : monogram || "PR",
-          color: tab === "emoji" ? null : color,
-          updatedAt: 0,
-        };
+      : tab === "image"
+        ? imageDataUrl
+          ? {
+              projectId: "preview",
+              kind: "image",
+              value: imageDataUrl,
+              color: null,
+              updatedAt: 0,
+            }
+          : null
+        : {
+            projectId: "preview",
+            kind: tab,
+            value: tab === "emoji" ? emoji : tab === "icon" ? iconId : monogram || "PR",
+            color: tab === "emoji" ? null : color,
+            updatedAt: 0,
+          };
+
+  const canSave = tab !== "image" || imageDataUrl.startsWith("data:image/");
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
@@ -288,14 +402,14 @@ export function ProjectIconPickerDialog({
         </DialogHeader>
 
         <div className="flex flex-col gap-3 py-1">
-          <div className="grid grid-cols-4 gap-1 rounded-lg bg-muted p-1 text-xs">
-            {(["auto", "emoji", "icon", "monogram"] as const).map((mode) => (
+          <div className="grid grid-cols-5 gap-1 rounded-lg bg-muted p-1 text-xs">
+            {(["auto", "image", "emoji", "icon", "monogram"] as const).map((mode) => (
               <button
                 key={mode}
                 type="button"
                 onClick={() => setTab(mode)}
                 className={cn(
-                  "rounded-md px-2 py-1 font-medium capitalize transition-colors",
+                  "cursor-pointer rounded-md px-1.5 py-1 font-medium capitalize transition-colors",
                   tab === mode
                     ? "bg-background text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground",
@@ -305,6 +419,77 @@ export function ProjectIconPickerDialog({
               </button>
             ))}
           </div>
+
+          {tab === "image" ? (
+            <div className="flex flex-col gap-2.5">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/svg+xml,image/gif"
+                className="hidden"
+                onChange={handleFileInputChange}
+              />
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDraggingFile(true);
+                }}
+                onDragLeave={() => setDraggingFile(false)}
+                onDrop={handleDrop}
+                className={cn(
+                  "flex flex-col items-center justify-center gap-2.5 rounded-lg border border-dashed p-4 text-center transition-colors",
+                  draggingFile
+                    ? "border-primary bg-primary/5"
+                    : "border-border bg-muted/25 hover:border-muted-foreground/50",
+                )}
+              >
+                {imageDataUrl ? (
+                  <img
+                    src={imageDataUrl}
+                    alt=""
+                    className="size-14 rounded-lg border border-border object-cover shadow-xs"
+                  />
+                ) : (
+                  <div className="flex size-12 items-center justify-center rounded-lg border border-border bg-background text-xs font-medium text-muted-foreground">
+                    IMG
+                  </div>
+                )}
+                <div className="space-y-0.5">
+                  <p className="text-xs font-medium text-foreground">
+                    {imageDataUrl ? "Custom icon ready" : "Upload a project logo or image"}
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    PNG, JPG, WebP, SVG, or GIF — auto-cropped to a crisp square icon
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    {imageDataUrl ? "Choose another image…" : "Choose image…"}
+                  </Button>
+                  {imageDataUrl ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setImageDataUrl("")}
+                    >
+                      Remove
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+              {imageError ? (
+                <p role="alert" className="text-xs text-destructive">
+                  {imageError}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
 
           {tab === "auto" ? (
             <div className="flex items-center gap-3 rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground">
@@ -419,9 +604,17 @@ export function ProjectIconPickerDialog({
             <Button
               type="button"
               size="sm"
+              disabled={!canSave}
               onClick={() => {
                 if (tab === "auto") {
                   onReset();
+                } else if (tab === "image") {
+                  if (!imageDataUrl) return;
+                  onSave({
+                    kind: "image",
+                    value: imageDataUrl,
+                    color: null,
+                  });
                 } else {
                   onSave({
                     kind: tab,

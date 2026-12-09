@@ -4,6 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { usePortalScopeProps } from "../lib/portal-scope";
 import { ClockIcon } from "./lucide-icons";
 import {
   localSnoozeDate,
@@ -29,6 +30,7 @@ export function SnoozePopoverButton({
   onRequestCustom: () => void;
 }) {
   const presets = open ? resolveSnoozePresets(new Date()) : [];
+  const portalScopeProps = usePortalScopeProps();
 
   return (
     <PopoverPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -47,10 +49,14 @@ export function SnoozePopoverButton({
       </PopoverPrimitive.Trigger>
       <PopoverPrimitive.Portal>
         <PopoverPrimitive.Content
+          {...portalScopeProps}
           side="bottom"
           align="end"
           sideOffset={4}
           onClick={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onContextMenu={(event) => event.stopPropagation()}
+          onPointerDown={(event) => event.stopPropagation()}
           className="z-50 w-56 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none"
         >
           <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
@@ -62,10 +68,12 @@ export function SnoozePopoverButton({
               type="button"
               onClick={(event) => {
                 event.stopPropagation();
+                const fresh = resolveSnoozePresets(new Date());
+                const picked = fresh.find((p) => p.id === preset.id) ?? preset;
                 onOpenChange(false);
-                onSnooze(preset.snoozedUntil);
+                onSnooze(picked.snoozedUntil);
               }}
-              className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent hover:text-accent-foreground"
+              className="flex w-full cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left text-xs outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground"
             >
               <span className="truncate font-medium">{preset.label}</span>
               {preset.whenLabel ? (
@@ -83,7 +91,7 @@ export function SnoozePopoverButton({
               onOpenChange(false);
               onRequestCustom();
             }}
-            className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors hover:bg-accent hover:text-accent-foreground"
+            className="flex w-full cursor-pointer items-center justify-between rounded-md px-2 py-1.5 text-left text-xs font-medium outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:bg-accent focus-visible:text-accent-foreground"
           >
             <span>Custom…</span>
           </button>

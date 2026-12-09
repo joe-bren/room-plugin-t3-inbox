@@ -1,176 +1,130 @@
 import { useEffect, useRef } from "react";
 import { useComposer } from "@cloudroom-dev/plugin-sdk/app";
 import {
-  clearActiveDraftOnSubmit,
-  consumeComposeMountIntent,
-  matchesAnyParkedDraftText,
-  parkNewThreadDraft,
-  registerActiveNewThreadSwitcher,
-  registerComposerClearer,
-  setActiveDraftId,
-  updateOpenSavedDraft,
+  clearNativeRootMirrorOnSubmit,
+  flushDraftStorageNow,
+  mirrorNativeRootCompose,
+  registerThreadComposerHandle,
+  syncComposeDraft,
   upsertThreadDraftPreview,
+  useDraftStore,
+  type CompatComposerHandle,
 } from "./draft-store";
 
 /**
- * Invisible composer observer registered on ["new-thread", "thread"].
+ * Extract our `draft_<id>` from an embedded `experimental_NewThreadComposer` composer key
+ * (e.g. `room.promptbox.contents-plugin-draft-t3-inbox%3Adraft_abc123-3`).
+ */
+function extractDraftIdFromComposerKey(key: string | null | undefined): string | null {
+  if (!key) return null;
+  try {
+    const decoded = decodeURIComponent(key);
+    const match = decoded.match(/t3-inbox:(draft_[a-zA-Z0-9_-]+)/);
+    return match?.[1] ?? null;
+  } catch {
+    const match = key.match(/t3-inbox[:%3A]+(draft_[a-zA-Z0-9_-]+)/i);
+    return match?.[1] ?? null;
+  }
+}
+
+/**
+ * Invisible composer observer mounted on ["new-thread", "thread"].
  *
- * Multi-draft behavior matching T3 Code:
- * - Typing in a New Thread and leaving parks it as an independent yellow draft card
- *   at the top of the sidebar, and clears the underlying root composer so the next
- *   time you open New Thread it starts completely blank.
- * - Clicking a yellow draft card reopens that specific draft (even if you are already
- *   on the New Thread screen, parking whatever you were typing first).
+ * - Inside our T3 New Thread compose page (`draftKey = "t3-inbox:<draftId>"`):
+ *   mirrors text, attachments, and selected project into that exact draft card.
+ * - Inside Cloudroom's built-in root `/` compose screen:
+ *   mirrors snapshot so navigating away parks it into a yellow draft card and clears `/`
+ *   (using dual-compat `clearComposerSafely` — never throws on v195).
+ * - Inside any existing thread:
+ *   retains the off-screen-writable composer handle and tracks unsent draft presence so
+ *   both the T3 yellow Notepad indicator and hover `×` discard work on v195 and 0.6.58+.
  */
 export function DraftObserverBanner() {
-  const composer = useComposer();
+  const composer = useComposer() as CompatComposerHandle;
+  const { activeDraftId } = useDraftStore();
+
   const scopeKind = composer.scope.kind;
   const projectId = composer.scope.kind === "new-thread" ? composer.scope.projectId : null;
   const threadId = composer.scope.kind === "thread" ? composer.scope.threadId : null;
-  const text = composer.text;
-  const attachmentCount = composer.attachmentCount;
-  const isSubmitting = composer.isSubmitting;
+  const text = composer.text ?? "";
+  const attachmentCount = composer.attachmentCount ?? 0;
+  const isSubmitting = composer.isSubmitting === true;
+  const composerKey = composer.key ?? "";
 
-  const editingDraftIdRef = useRef<string | null>(null);
-  const submittedRef = useRef(false);
-  // Window during which an async rehydration of an already-parked draft text is auto-cleared.
-  const blankHydrationGuardUntilRef = useRef<number>(0);
-  const latestRef = useRef({
-    projectId,
-    text,
-    attachmentCount,
-    composer,
-  });
-  latestRef.current = { projectId, text, attachmentCount, composer };
+  // Determine whether this banner is mounted inside our T3 Compose panel or native `/`.
+  const keyDraftId = extractDraftIdFromComposerKey(composerKey);
+  const composeDraftId =
+    scopeKind === "new-thread" ? keyDraftId ?? activeDraftId : null;
 
-  // Mount & unmount lifecycle for the New Thread composer.
+  const wasSubmittingRef = useRef(false);
+
+  // Subscribe to `onSubmitted` when available on newer Cloudroom hosts.
   useEffect(() => {
-    if (scopeKind !== "new-thread") return;
-    submittedRef.current = false;
-    const { openDraft, shouldClearStaleComposer } = consumeComposeMountIntent();
-    editingDraftIdRef.current = openDraft?.id ?? null;
-
-    if (openDraft) {
-      blankHydrationGuardUntilRef.current = 0;
-      if (latestRef.current.text !== openDraft.text) {
-        latestRef.current.composer.replace({
-          text: openDraft.text,
-          mentions: [],
-        });
-      }
-    } else if (shouldClearStaleComposer) {
-      blankHydrationGuardUntilRef.current = Date.now() + 350;
-      if (!latestRef.current.composer.isEmpty) {
-        latestRef.current.composer.replace({
-          text: "",
-          mentions: [],
-          attachments: [],
-        });
-      }
-    } else {
-      blankHydrationGuardUntilRef.current = 0;
-    }
-
-    const unregisterSwitcher = registerActiveNewThreadSwitcher((targetDraft) => {
-      if (editingDraftIdRef.current === targetDraft.id) return;
-      const snap = latestRef.current;
-      const hasContent = snap.text.trim().length > 0 || snap.attachmentCount > 0;
-      if (hasContent) {
-        parkNewThreadDraft({
-          draftId: editingDraftIdRef.current,
-          projectId: snap.projectId,
-          text: snap.text,
-          attachmentCount: snap.attachmentCount,
-        });
-      }
-      blankHydrationGuardUntilRef.current = 0;
-      editingDraftIdRef.current = targetDraft.id;
-      setActiveDraftId(targetDraft.id);
-      snap.composer.replace({
-        text: targetDraft.text,
-        mentions: [],
-      });
-    });
-
-    return () => {
-      unregisterSwitcher();
-      if (submittedRef.current) return;
-      const snap = latestRef.current;
-      const hasContent = snap.text.trim().length > 0 || snap.attachmentCount > 0;
-      if (hasContent) {
-        parkNewThreadDraft({
-          draftId: editingDraftIdRef.current,
-          projectId: snap.projectId,
-          text: snap.text,
-          attachmentCount: snap.attachmentCount,
-        });
-      } else if (editingDraftIdRef.current) {
-        parkNewThreadDraft({
-          draftId: editingDraftIdRef.current,
-          projectId: snap.projectId,
+    if (typeof composer.onSubmitted !== "function") return undefined;
+    return composer.onSubmitted(() => {
+      if (scopeKind === "new-thread" && !composeDraftId) {
+        clearNativeRootMirrorOnSubmit();
+      } else if (scopeKind === "thread" && threadId) {
+        upsertThreadDraftPreview({
+          threadId,
           text: "",
           attachmentCount: 0,
+          handle: composer,
         });
       }
-      editingDraftIdRef.current = null;
-    };
-  }, [scopeKind]);
+    });
+  }, [composer, scopeKind, composeDraftId, threadId]);
 
-  // Register clearer so clicking X on an open draft card wipes the composer too.
+  // Flush debounced storage on unmount.
   useEffect(() => {
-    if (scopeKind === "new-thread" && editingDraftIdRef.current) {
-      return registerComposerClearer(`new:${editingDraftIdRef.current}`, () => {
-        editingDraftIdRef.current = null;
-        composer.replace({ text: "", mentions: [], attachments: [] });
-      });
-    }
-    if (scopeKind === "thread" && threadId) {
-      return registerComposerClearer(`thread:${threadId}`, () => {
-        composer.replace({ text: "", mentions: [], attachments: [] });
-      });
-    }
-    return undefined;
-  }, [composer, scopeKind, threadId, text]);
+    return () => {
+      flushDraftStorageNow();
+    };
+  }, []);
 
-  // Track edits, async stale rehydration, and submits while mounted.
+  // Mirror state for T3 Compose drafts, native `/` compose, and existing threads.
   useEffect(() => {
     if (scopeKind === "new-thread") {
-      if (isSubmitting) {
-        submittedRef.current = true;
-        blankHydrationGuardUntilRef.current = 0;
-        clearActiveDraftOnSubmit(editingDraftIdRef.current);
-        editingDraftIdRef.current = null;
-        return;
-      }
-      if (
-        editingDraftIdRef.current === null &&
-        blankHydrationGuardUntilRef.current > Date.now() &&
-        text.trim().length > 0 &&
-        matchesAnyParkedDraftText(text)
-      ) {
-        blankHydrationGuardUntilRef.current = 0;
-        composer.replace({ text: "", mentions: [], attachments: [] });
-        return;
-      }
-      if (editingDraftIdRef.current) {
-        updateOpenSavedDraft({
-          draftId: editingDraftIdRef.current,
+      if (composeDraftId) {
+        syncComposeDraft({
+          draftId: composeDraftId,
           projectId,
           text,
           attachmentCount,
+          handle: composer,
         });
+      } else {
+        mirrorNativeRootCompose({
+          handle: composer,
+          projectId,
+          text,
+          attachmentCount,
+          isSubmitting,
+        });
+        if (wasSubmittingRef.current && !isSubmitting && text.trim().length === 0 && attachmentCount === 0) {
+          clearNativeRootMirrorOnSubmit();
+        }
       }
+      wasSubmittingRef.current = isSubmitting;
       return;
     }
 
     if (scopeKind === "thread" && threadId) {
+      registerThreadComposerHandle(threadId, composer);
       if (isSubmitting) {
-        upsertThreadDraftPreview({ threadId, text: "", attachmentCount: 0 });
-      } else {
-        upsertThreadDraftPreview({ threadId, text, attachmentCount });
+        // Don't delete on failed submit; wait for empty text or onSubmitted.
+        wasSubmittingRef.current = true;
+        return;
       }
+      wasSubmittingRef.current = false;
+      upsertThreadDraftPreview({
+        threadId,
+        text,
+        attachmentCount,
+        handle: composer,
+      });
     }
-  }, [composer, scopeKind, projectId, threadId, text, attachmentCount, isSubmitting]);
+  }, [composer, scopeKind, composeDraftId, projectId, threadId, text, attachmentCount, isSubmitting]);
 
   return null;
 }

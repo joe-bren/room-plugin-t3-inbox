@@ -1,4 +1,14 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import {
+  memo,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
+import * as ContextMenu from "@radix-ui/react-context-menu";
 import * as HoverCardPrimitive from "@radix-ui/react-hover-card";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { toast } from "sonner";
@@ -18,6 +28,7 @@ import {
   type PluginSidebarThread,
 } from "@cloudroom-dev/plugin-sdk/app";
 import { cn } from "@/lib/utils";
+import { usePortalScopeProps } from "../lib/portal-scope";
 import {
   AlarmClockIcon,
   AlarmClockOffIcon,
@@ -71,7 +82,9 @@ import {
   discardNewThreadDraft,
   discardThreadDraft,
   formatDraftPreview,
-  prepareOpenSavedDraft,
+  generateDraftId,
+  parkComposeDraft,
+  useDraftStore,
   type SavedNewThreadDraft,
 } from "./draft-store";
 import {
@@ -84,9 +97,36 @@ import {
   type ThreadLifecycleRecord,
 } from "./shared";
 
+// Exact T3 Code subtle warm yellow draft surface (bg-warning/4 hover:bg-warning/8) — no heavy ring.
 const DRAFT_SURFACE_CLASS =
-  "bg-amber-500/[0.08] hover:bg-amber-500/[0.13] ring-1 ring-inset ring-amber-500/20";
+  "bg-amber-500/[0.05] hover:bg-amber-500/[0.09] dark:bg-amber-400/[0.06] dark:hover:bg-amber-400/[0.11]";
 const DRAFT_PEN_CLASS = "size-3 shrink-0 text-amber-600 dark:text-amber-400";
+
+// Single shared 1-second clock for all WorkingTimer instances (avoids one setInterval per row).
+let secondNow = Date.now();
+const secondListeners = new Set<() => void>();
+let secondInterval: ReturnType<typeof setInterval> | null = null;
+
+function subscribeSecondTick(listener: () => void) {
+  secondListeners.add(listener);
+  if (secondInterval === null && typeof window !== "undefined") {
+    secondInterval = setInterval(() => {
+      secondNow = Date.now();
+      for (const l of secondListeners) l();
+    }, 1000);
+  }
+  return () => {
+    secondListeners.delete(listener);
+    if (secondListeners.size === 0 && secondInterval !== null) {
+      clearInterval(secondInterval);
+      secondInterval = null;
+    }
+  };
+}
+
+function getSecondSnapshot() {
+  return secondNow;
+}
 
 function MachineIcon({ kind, className }: { kind: HostMachineKind; className?: string }) {
   switch (kind) {
@@ -148,11 +188,7 @@ function resolveEnvironmentBadge(
 }
 
 function WorkingTimer({ startedAt }: { startedAt: number }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, []);
+  const now = useSyncExternalStore(subscribeSecondTick, getSecondSnapshot, getSecondSnapshot);
   return <span className="tabular-nums">{formatWorkingDuration(now - startedAt)}</span>;
 }
 
@@ -309,81 +345,115 @@ export function SidebarDraftBlock({
   onNavigate: () => void;
 }) {
   const navigate = useRoomNavigate();
+  const portalScopeProps = usePortalScopeProps();
   if (drafts.length === 0) return null;
 
   const openDraft = (draft: SavedNewThreadDraft) => {
-    prepareOpenSavedDraft(draft.id);
-    navigate.toCompose({
-      ...(draft.projectId ? { projectId: draft.projectId } : {}),
-      initialPrompt: draft.text,
-      focusPrompt: true,
-    });
+    if (activeDraftId && activeDraftId !== draft.id) {
+      parkComposeDraft(activeDraftId);
+    }
+    navigate.toPluginPanel("compose", { subPath: draft.id });
     onNavigate();
+  };
+
+  const handleDiscard = (draft: SavedNewThreadDraft) => {
+    const wasActive = draft.id === activeDraftId;
+    discardNewThreadDraft(draft.id);
+    if (wasActive) {
+      navigate.toPluginPanel("compose", { subPath: generateDraftId(), replace: true });
+    }
   };
 
   return (
     <section aria-label="Unsent drafts" className="mb-1">
-      <ul className="flex flex-col gap-1">
+      <ul className="flex flex-col">
         {drafts.map((draft) => {
           const project = draft.projectId ? projectsById.get(draft.projectId) ?? null : null;
+          const projectLabel = project && !project.isPersonal ? project.name : "No project";
           const preview = formatDraftPreview(draft.text, draft.attachmentCount);
           const isEditing = draft.id === activeDraftId;
           return (
-            <li key={draft.id} className="list-none">
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => openDraft(draft)}
-                onKeyDown={(e) => {
-                  if ((e.target as HTMLElement).closest("button")) return;
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    openDraft(draft);
-                  }
-                }}
-                className={cn(
-                  "group/draft relative w-full cursor-pointer rounded-md px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-                  isEditing
-                    ? "bg-sidebar-accent ring-1 ring-inset ring-amber-500/40"
-                    : DRAFT_SURFACE_CLASS,
-                )}
-              >
-                <div className="flex h-5 min-w-0 items-center gap-1.5">
-                  <SquarePenIcon aria-hidden className={DRAFT_PEN_CLASS} />
-                  <ProjectMark
-                    projectName={project?.name ?? "New thread"}
-                    iconConfig={draft.projectId ? projectIconsById.get(draft.projectId) ?? null : null}
-                    faviconDataUrl={draft.projectId ? faviconsByProjectId.get(draft.projectId) ?? null : null}
-                    className="size-4"
-                  />
-                  <span className="min-w-0 flex-1 truncate text-xs font-medium text-amber-700 dark:text-amber-300/90">
-                    {project?.name ?? "New thread"}
-                  </span>
-                  <span className="text-[11px] font-medium text-amber-600/80 group-hover/draft:hidden dark:text-amber-400/80">
-                    Draft
-                  </span>
-                  <button
-                    type="button"
-                    aria-label="Discard draft"
-                    title="Discard draft"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      discardNewThreadDraft(draft.id);
+            <ContextMenu.Root key={draft.id}>
+              <ContextMenu.Trigger asChild>
+                <li className="list-none py-0.5">
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    aria-current={isEditing ? "page" : undefined}
+                    onClick={() => openDraft(draft)}
+                    onKeyDown={(e) => {
+                      if ((e.target as HTMLElement).closest("button")) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        openDraft(draft);
+                      }
                     }}
-                    className="hidden cursor-pointer items-center justify-center rounded p-0.5 text-muted-foreground hover:text-foreground group-hover/draft:inline-flex"
+                    className={cn(
+                      "group/draft relative w-full cursor-pointer overflow-hidden rounded-md px-2.5 py-2 text-left transition-colors outline-none select-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                      isEditing
+                        ? "bg-sidebar-accent text-sidebar-foreground ring-1 ring-inset ring-sidebar-border/60"
+                        : DRAFT_SURFACE_CLASS,
+                    )}
+                  >
+                    <div className="flex h-5 min-w-0 items-center gap-1.5">
+                      <SquarePenIcon aria-hidden className={DRAFT_PEN_CLASS} />
+                      {project && !project.isPersonal ? (
+                        <ProjectMark
+                          projectName={project.name}
+                          iconConfig={draft.projectId ? projectIconsById.get(draft.projectId) ?? null : null}
+                          faviconDataUrl={draft.projectId ? faviconsByProjectId.get(draft.projectId) ?? null : null}
+                          className="size-4"
+                        />
+                      ) : null}
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-muted-foreground">
+                        {projectLabel}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Discard draft"
+                        title="Discard draft"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDiscard(draft);
+                        }}
+                        className="pointer-events-none ml-auto inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:pointer-events-auto focus-visible:opacity-100 group-hover/draft:pointer-events-auto group-hover/draft:opacity-100"
+                      >
+                        <XIcon className="size-3" />
+                      </button>
+                    </div>
+                    <div className="mt-0.5 truncate text-sm font-medium text-foreground/90">
+                      {preview}
+                    </div>
+                  </div>
+                </li>
+              </ContextMenu.Trigger>
+              <ContextMenu.Portal>
+                <ContextMenu.Content
+                  {...portalScopeProps}
+                  onContextMenu={(e) => e.stopPropagation()}
+                  className="z-50 min-w-44 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg outline-none"
+                >
+                  <ContextMenu.Item
+                    onSelect={() => openDraft(draft)}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs outline-none select-none transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground data-[highlighted]:bg-accent data-[highlighted]:text-accent-foreground"
+                  >
+                    <SquarePenIcon className="size-3.5 text-muted-foreground" />
+                    <span>Open draft</span>
+                  </ContextMenu.Item>
+                  <ContextMenu.Item
+                    onSelect={() => handleDiscard(draft)}
+                    className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs text-destructive outline-none select-none transition-colors hover:bg-destructive/12 focus:bg-destructive/12 data-[highlighted]:bg-destructive/12"
                   >
                     <XIcon className="size-3.5" />
-                  </button>
-                </div>
-                <div className="mt-0.5 truncate text-sm font-medium text-foreground/90">
-                  {preview}
-                </div>
-              </div>
-            </li>
+                    <span>Discard draft</span>
+                  </ContextMenu.Item>
+                </ContextMenu.Content>
+              </ContextMenu.Portal>
+            </ContextMenu.Root>
           );
         })}
       </ul>
-      <div aria-hidden className="mx-2 my-1.5 h-px bg-sidebar-border/70" />
+      <div aria-hidden className="mx-2 my-1.5 h-px bg-sidebar-border/60" />
     </section>
   );
 }
@@ -458,17 +528,21 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
 
   const navigate = useRoomNavigate();
   const sdk = useSdk();
+  const portalScopeProps = usePortalScopeProps();
   const { splitProps, layout } = useSidebarThreadSplit(thread.id);
   const { pullRequest } = useSidebarThreadPullRequest(thread.id);
   const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
+  const draftState = useDraftStore();
   const pluginRowStatus = useSidebarThreadRowStatus(thread.id);
   const jumpShortcut = useSidebarThreadShortcut(thread.id);
 
   const [isRenaming, setIsRenaming] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [subagentsOpen, setSubagentsOpen] = useState(false);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
 
-  const hasDraft = !isActive && hasUnsubmittedDraft;
+  const hasPluginThreadDraft = Boolean(draftState.threadDrafts[thread.id]);
+  const hasDraft = !isActive && layout === null && (hasUnsubmittedDraft || hasPluginThreadDraft);
   const rowStatus = resolveRowStatus(thread, record, nowMs);
   const wokeAt = resolveUnseenWokeAt(thread, record, nowMs);
   const parkable = canParkThread(thread);
@@ -565,6 +639,7 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
       disabled={isRenaming}
       isScopedToProject={isScopedToProject}
       isRegeneratingTitle={isRegeneratingTitle}
+      onOpenChange={setContextMenuOpen}
       onStartRename={() => setIsRenaming(true)}
       onRegenerateTitle={handleRegenerateTitle}
       onSettle={onSettle}
@@ -581,11 +656,6 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
         <HoverCardPrimitive.Root openDelay={550} closeDelay={100}>
           <HoverCardPrimitive.Trigger asChild>
             <div
-              onDoubleClick={(e) => {
-                if ((e.target as HTMLElement).closest("button, a, input")) return;
-                e.preventDefault();
-                setIsRenaming(true);
-              }}
               onKeyDown={(e) => {
                 if (e.key === "F2" && !isRenaming) {
                   e.preventDefault();
@@ -596,11 +666,13 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                 "group/card relative rounded-md px-2.5 py-2 transition-colors select-none",
                 isActive
                   ? "bg-sidebar-accent text-sidebar-foreground ring-1 ring-inset ring-sidebar-border/60"
-                  : hasDraft
-                    ? DRAFT_SURFACE_CLASS
-                    : layout !== null
-                      ? "bg-sidebar-accent/35 hover:bg-sidebar-accent/65"
-                      : "hover:bg-sidebar-accent/65",
+                  : contextMenuOpen
+                    ? "bg-sidebar-accent/70 text-sidebar-foreground"
+                    : hasDraft
+                      ? DRAFT_SURFACE_CLASS
+                      : layout !== null
+                        ? "bg-sidebar-accent/35 hover:bg-sidebar-accent/65"
+                        : "hover:bg-sidebar-accent/65",
                 recede && working && "opacity-75 transition-opacity hover:opacity-100",
               )}
             >
@@ -613,6 +685,11 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                 aria-keyshortcuts={jumpShortcut?.ariaKeyshortcuts}
                 {...splitProps}
                 onClick={handleOpen}
+                onDoubleClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setIsRenaming(true);
+                }}
                 className="absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               />
 
@@ -657,9 +734,8 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                         className={cn(
                           "flex items-center gap-1 text-xs tabular-nums transition-opacity",
                           (parkable || hasDraft) &&
-                            rowStatus.kind !== "woke" &&
-                            "group-hover/card:hidden",
-                          snoozeOpen && "hidden",
+                            "group-hover/card:opacity-0 group-has-[:focus-visible]/card:opacity-0",
+                          snoozeOpen && "opacity-0",
                         )}
                       >
                         {pluginRowStatus ? (
@@ -707,8 +783,8 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                       {parkable || hasDraft ? (
                         <span
                           className={cn(
-                            "pointer-events-auto hidden items-center gap-0.5 group-hover/card:flex",
-                            snoozeOpen && "flex",
+                            "pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-hover/card:pointer-events-auto group-hover/card:static group-hover/card:opacity-100",
+                            snoozeOpen && "pointer-events-auto static opacity-100",
                           )}
                         >
                           {hasDraft ? (
@@ -849,10 +925,14 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
                       </PopoverPrimitive.Trigger>
                       <PopoverPrimitive.Portal>
                         <PopoverPrimitive.Content
+                          {...portalScopeProps}
                           side="right"
                           align="start"
                           sideOffset={6}
                           onClick={(e) => e.stopPropagation()}
+                          onDoubleClick={(e) => e.stopPropagation()}
+                          onContextMenu={(e) => e.stopPropagation()}
+                          onPointerDown={(e) => e.stopPropagation()}
                           className="z-50 w-68 rounded-lg border border-border bg-popover p-1.5 text-popover-foreground shadow-lg outline-none"
                         >
                           <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-muted-foreground">
@@ -950,12 +1030,15 @@ export const ThreadCard = memo(function ThreadCard(props: ThreadCardProps) {
             </div>
           </HoverCardPrimitive.Trigger>
 
-          {!isRenaming && !snoozeOpen && !subagentsOpen ? (
+          {!isRenaming && !snoozeOpen && !subagentsOpen && !contextMenuOpen ? (
             <HoverCardPrimitive.Portal>
               <HoverCardPrimitive.Content
+                {...portalScopeProps}
                 side="right"
                 align="start"
                 sideOffset={8}
+                onContextMenu={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
                 className="z-50 w-72 rounded-xl border border-border bg-popover/95 p-3 text-popover-foreground shadow-lg backdrop-blur-md outline-none"
               >
                 <div className="flex flex-col gap-2">
@@ -1087,8 +1170,13 @@ export const SlimRow = memo(function SlimRow({
   const navigate = useRoomNavigate();
   const sdk = useSdk();
   const { splitProps } = useSidebarThreadSplit(thread.id);
+  const { hasUnsubmittedDraft } = useSidebarThreadDraft(thread.id);
+  const jumpShortcut = useSidebarThreadShortcut(thread.id);
+  const draftState = useDraftStore();
   const [isRenaming, setIsRenaming] = useState(false);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
 
+  const hasDraft = !isActive && (hasUnsubmittedDraft || Boolean(draftState.threadDrafts[thread.id]));
   const wakeUntil = record?.snoozedUntil ?? null;
   const settledAt = record?.settledAt ?? Math.max(thread.createdAt, thread.latestAttentionAt);
 
@@ -1108,6 +1196,7 @@ export const SlimRow = memo(function SlimRow({
       disabled={isRenaming}
       isScopedToProject={isScopedToProject}
       isRegeneratingTitle={isRegeneratingTitle}
+      onOpenChange={setContextMenuOpen}
       onStartRename={() => setIsRenaming(true)}
       onRegenerateTitle={handleRegenerateTitle}
       onSettle={onSettle}
@@ -1126,7 +1215,11 @@ export const SlimRow = memo(function SlimRow({
             "group/slim relative flex h-9 items-center gap-2 rounded-md px-2.5 transition-colors select-none",
             isActive
               ? "bg-sidebar-accent text-sidebar-foreground"
-              : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
+              : contextMenuOpen
+                ? "bg-sidebar-accent/70 text-sidebar-foreground"
+                : hasDraft
+                  ? cn(DRAFT_SURFACE_CLASS, "text-sidebar-foreground")
+                  : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
           )}
         >
           <a
@@ -1135,19 +1228,32 @@ export const SlimRow = memo(function SlimRow({
             href={thread.href}
             aria-label={threadDisplayTitle(thread)}
             aria-current={isActive ? "page" : undefined}
+            aria-keyshortcuts={jumpShortcut?.ariaKeyshortcuts}
             {...splitProps}
             onClick={(e) => {
               e.preventDefault();
               navigate.toThread(thread.id, { split: e.metaKey || e.ctrlKey });
               onNavigate();
             }}
+            onDoubleClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setIsRenaming(true);
+            }}
             className="absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           />
+
+          {hasDraft ? (
+            <span title="Unsent draft" className="pointer-events-none relative inline-flex shrink-0 items-center">
+              <SquarePenIcon aria-hidden className={DRAFT_PEN_CLASS} />
+            </span>
+          ) : null}
 
           <span
             className={cn(
               "pointer-events-none relative flex shrink-0 items-center transition-opacity",
               (!isActive || shelf === "settled") &&
+                !hasDraft &&
                 "opacity-45 grayscale group-hover/slim:opacity-100 group-hover/slim:grayscale-0",
             )}
           >
@@ -1182,37 +1288,63 @@ export const SlimRow = memo(function SlimRow({
           )}
 
           <span className="relative ml-auto flex h-6 shrink-0 items-center justify-end">
-            <span className="pointer-events-none inline-flex items-center gap-1 text-xs tabular-nums group-hover/slim:hidden">
-              {shelf === "snoozed" && wakeUntil !== null ? (
-                <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
-                  <AlarmClockIcon className="size-3" />
-                  <span>{snoozeWakeLabel(wakeUntil, nowMs)}</span>
+            {jumpShortcut ? (
+              <kbd className="rounded border border-border bg-background/90 px-1 py-0.5 font-mono text-[10px] font-medium text-foreground shadow-2xs">
+                {jumpShortcut.label}
+              </kbd>
+            ) : (
+              <>
+                <span className="pointer-events-none inline-flex items-center gap-1 text-xs tabular-nums transition-opacity group-hover/slim:opacity-0">
+                  {shelf === "snoozed" && wakeUntil !== null ? (
+                    <span className="inline-flex items-center gap-1 text-sky-600 dark:text-sky-400">
+                      <AlarmClockIcon className="size-3" />
+                      <span>{snoozeWakeLabel(wakeUntil, nowMs)}</span>
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground/80">
+                      {formatCompactRelativeTime(settledAt, nowMs)}
+                    </span>
+                  )}
                 </span>
-              ) : (
-                <span className="text-muted-foreground/80">
-                  {formatCompactRelativeTime(settledAt, nowMs)}
-                </span>
-              )}
-            </span>
 
-            <button
-              type="button"
-              aria-label={shelf === "snoozed" ? "Wake thread now" : "Un-settle thread"}
-              title={shelf === "snoozed" ? "Wake thread now" : "Un-settle thread"}
-              onClick={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onRestore();
-              }}
-              onPointerDown={(e) => e.stopPropagation()}
-              className="pointer-events-auto hidden cursor-pointer items-center rounded-md p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground group-hover/slim:inline-flex"
-            >
-              {shelf === "snoozed" ? (
-                <AlarmClockOffIcon className="size-3.5" />
-              ) : (
-                <Undo2Icon className="size-3.5" />
-              )}
-            </button>
+                <span className="pointer-events-none absolute inset-y-0 right-0 flex items-center gap-0.5 opacity-0 transition-opacity has-[:focus-visible]:pointer-events-auto has-[:focus-visible]:static has-[:focus-visible]:opacity-100 group-hover/slim:pointer-events-auto group-hover/slim:static group-hover/slim:opacity-100">
+                  {hasDraft ? (
+                    <button
+                      type="button"
+                      aria-label="Discard draft"
+                      title="Discard draft"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        discardThreadDraft(thread.id);
+                      }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      className="inline-flex cursor-pointer items-center rounded-md p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                    >
+                      <XIcon className="size-3.5" />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    aria-label={shelf === "snoozed" ? "Wake thread now" : "Un-settle thread"}
+                    title={shelf === "snoozed" ? "Wake thread now" : "Un-settle thread"}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      onRestore();
+                    }}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    className="inline-flex cursor-pointer items-center rounded-md p-1 text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+                  >
+                    {shelf === "snoozed" ? (
+                      <AlarmClockOffIcon className="size-3.5" />
+                    ) : (
+                      <Undo2Icon className="size-3.5" />
+                    )}
+                  </button>
+                </span>
+              </>
+            )}
           </span>
         </div>
       </li>

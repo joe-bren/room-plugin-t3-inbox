@@ -63,10 +63,10 @@ import {
 } from "./shared";
 import { useT3InboxStore } from "./use-t3-inbox-store";
 
-// Exact T3 Code floating card geometry (chatCanvasLayout.ts: 640 + 48 + 32 + 12 + 264 = 996px).
+// T3 Code floating card geometry (fits 13"/14" MacBook Pros with sidebar open; hides on split/panel).
 const CARD_WIDTH = 264;
 const CARD_GAP = 12;
-const MIN_INLINE_PANE_WIDTH = 996;
+const MIN_INLINE_PANE_WIDTH = 900;
 const MIN_INLINE_PANE_HEIGHT = 320;
 const INLINE_OPEN_STORAGE_KEY = "room-plugin-t3-inbox:thread-details-inline-open";
 const PREFERRED_EDITOR_STORAGE_KEY = "room-plugin-t3-inbox:preferred-editor";
@@ -149,21 +149,40 @@ function findThreadHeaderElement(anchor: HTMLElement | null): HTMLElement | null
   return candidate;
 }
 
+function isRectInViewport(rect: DOMRect): boolean {
+  return (
+    rect.width > 0 &&
+    rect.height > 0 &&
+    rect.right > 0 &&
+    rect.left < window.innerWidth &&
+    rect.bottom > 0 &&
+    rect.top < window.innerHeight
+  );
+}
+
 function isCloudroomRightPanelOpen(headerEl: HTMLElement | null): boolean {
   if (typeof document === "undefined") return false;
-  // Cloudroom renders "Hide right panel" whenever the right secondary panel is open
-  // (and "Show right panel" when closed).
+  // Cloudroom keeps the closed right-panel drawer mounted off-screen (x > window.innerWidth)
+  // with offsetParent !== null! Check actual viewport intersection + this header's own toggle.
+  if (headerEl) {
+    const showBtn = headerEl.querySelector<HTMLElement>(
+      'button[aria-label*="Show right panel" i][aria-expanded="false"]',
+    );
+    if (showBtn && isRectInViewport(showBtn.getBoundingClientRect())) {
+      return false;
+    }
+    const expanded = headerEl.querySelector<HTMLElement>(
+      'button[aria-expanded="true"][aria-label*="right panel" i]',
+    );
+    if (expanded && isRectInViewport(expanded.getBoundingClientRect())) {
+      return true;
+    }
+  }
   const hideBtns = document.querySelectorAll<HTMLElement>(
     'button[aria-label^="Hide right panel"], button[aria-label*="Hide right panel"]',
   );
   for (const btn of Array.from(hideBtns)) {
-    if (btn.offsetParent !== null) return true;
-  }
-  if (headerEl) {
-    const expanded = headerEl.querySelector<HTMLElement>(
-      'button[aria-expanded="true"][aria-label*="right panel" i]',
-    );
-    if (expanded) return true;
+    if (isRectInViewport(btn.getBoundingClientRect())) return true;
   }
   return false;
 }
@@ -265,7 +284,7 @@ function useThreadPanePlacement(
       interactionTimerId = window.setTimeout(() => {
         interactionTimerId = null;
         scheduleMeasure();
-      }, 180);
+      }, 280);
     };
 
     measure();
@@ -767,7 +786,7 @@ export function ThreadDetailsFloat({ threadId, isCompactViewport }: PluginThread
                 width: CARD_WIDTH,
                 maxHeight: placement.maxHeight,
               }}
-              className="z-20 overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground shadow-2xl backdrop-blur-md"
+              className="z-30 overflow-hidden rounded-2xl border border-border/80 bg-popover/95 text-popover-foreground shadow-2xl backdrop-blur-md"
             >
               <div
                 className="overflow-y-auto"

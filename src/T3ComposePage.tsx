@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import * as PopoverPrimitive from "@radix-ui/react-popover";
 import {
   experimental_NewThreadComposer as NewThreadComposer,
@@ -13,6 +13,13 @@ import { cn } from "@/lib/utils";
 import { usePortalScopeProps } from "../lib/portal-scope";
 import { AddProjectDialog } from "./AddProjectDialog";
 import {
+  adaptExecutionForProjectSwitch,
+  findLiveComposerBridge,
+  mergeExecutionState,
+  resolveNewThreadComposerSeed,
+  type SavedDraftExecutionState,
+} from "./composer-execution";
+import {
   completeComposeDraftOnSubmit,
   draftStorageKeyFor,
   generateDraftId,
@@ -20,6 +27,7 @@ import {
   isDraftTombstoned,
   parkComposeDraft,
   setActiveComposeDraftId,
+  syncComposeDraftExecution,
   updateComposeDraftProject,
   useDraftStore,
 } from "./draft-store";
@@ -32,6 +40,7 @@ import {
   SparklesIcon,
 } from "./lucide-icons";
 import { ProjectMark } from "./project-icon";
+import { T3_COMPOSER_PLACEHOLDER } from "./t3-composer-markdown";
 import { ComposeDetailsFloat } from "./ThreadDetailsFloat";
 import { useT3InboxStore } from "./use-t3-inbox-store";
 
@@ -117,16 +126,165 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
 
   const selectedProjectIdRef = useRef<string | null>(null);
   const composeContainerRef = useRef<HTMLDivElement | null>(null);
+  const composerWrapperRef = useRef<HTMLDivElement | null>(null);
+
+  // Frozen seed snapshot for this draftId (only re-seeded intentionally on project switch,
+  // never on normal picker edits, so NewThreadComposer stays uncontrolled while preserving
+  // saved provider, model, effort, service tier, access mode, and Local/Cloud/Worktree).
+  const [seedExecution, setSeedExecution] = useState<SavedDraftExecutionState | null>(
+    () => getDraftById(draftId)?.execution ?? null,
+  );
+  const latestExecutionRef = useRef<SavedDraftExecutionState | undefined>(
+    seedExecution ?? undefined,
+  );
+  const pendingTargetRestoreRef = useRef<{
+    target: "cloud" | "vps";
+    triggered: boolean;
+    expiresAt: number;
+    cloudBaseBranch?: string | null;
+    cloudEnvironmentId?: string | null;
+    cloudInputsApplied: boolean;
+  } | null>(
+    seedExecution?.executionTarget === "cloud" || seedExecution?.executionTarget === "vps"
+      ? {
+          target: seedExecution.executionTarget,
+          triggered: false,
+          expiresAt: Date.now() + 2500,
+          cloudBaseBranch: seedExecution.cloudBaseBranch,
+          cloudEnvironmentId: seedExecution.cloudEnvironmentId,
+          cloudInputsApplied: false,
+        }
+      : null,
+  );
+
+  const armTargetRestore = useCallback((exec: SavedDraftExecutionState | null | undefined) => {
+    if (exec?.executionTarget === "cloud" || exec?.executionTarget === "vps") {
+      pendingTargetRestoreRef.current = {
+        target: exec.executionTarget,
+        triggered: false,
+        expiresAt: Date.now() + 2500,
+        cloudBaseBranch: exec.cloudBaseBranch,
+        cloudEnvironmentId: exec.cloudEnvironmentId,
+        cloudInputsApplied: false,
+      };
+    } else {
+      pendingTargetRestoreRef.current = null;
+    }
+  }, []);
+
+  const syncLiveExecution = useCallback(
+    (options?: { allowTargetRestore?: boolean }): SavedDraftExecutionState | undefined => {
+      const bridge = findLiveComposerBridge(composerWrapperRef.current);
+      if (!bridge) return latestExecutionRef.current;
+
+      const pending = pendingTargetRestoreRef.current;
+      if (pending) {
+        const matches =
+          (pending.target === "cloud" && bridge.cloudSelected) ||
+          (pending.target === "vps" && bridge.vpsSelected);
+        if (matches) {
+          if (!pending.cloudInputsApplied) {
+            pending.cloudInputsApplied = true;
+            if (pending.cloudBaseBranch !== undefined && bridge.setCloudBaseBranch) {
+              bridge.setCloudBaseBranch(pending.cloudBaseBranch);
+            }
+            if (pending.cloudEnvironmentId !== undefined && bridge.setCloudEnvironmentId) {
+              bridge.setCloudEnvironmentId(pending.cloudEnvironmentId);
+            }
+          }
+          pendingTargetRestoreRef.current = null;
+        } else if (options?.allowTargetRestore !== false) {
+          if (!pending.triggered) {
+            pending.triggered = true;
+            if (pending.target === "vps" && bridge.selectVps) {
+              bridge.selectVps();
+            } else if (bridge.selectCloud) {
+              bridge.selectCloud();
+            } else if (typeof window !== "undefined") {
+              window.dispatchEvent(new Event("cloudroom:select-cloud"));
+            }
+            return latestExecutionRef.current;
+          }
+          if (Date.now() < pending.expiresAt && !bridge.cloudUnavailable) {
+            // Wait for the triggered Cloud/VPS selection to commit before reading executionTarget.
+            return latestExecutionRef.current;
+          }
+          pendingTargetRestoreRef.current = null;
+        }
+      }
+
+      const observed: SavedDraftExecutionState = pendingTargetRestoreRef.current
+        ? { ...bridge.state, executionTarget: undefined }
+        : bridge.state;
+      const merged = mergeExecutionState(latestExecutionRef.current, observed);
+      latestExecutionRef.current = merged;
+      if (merged) {
+        syncComposeDraftExecution(draftId, merged);
+      }
+      return merged;
+    },
+    [draftId],
+  );
 
   // Register active compose draft synchronously in useLayoutEffect (before child banner effects)
   // and park it as a visible yellow draft card only when leaving this draft!
   useLayoutEffect(() => {
     setActiveComposeDraftId(draftId);
     return () => {
-      parkComposeDraft(draftId, selectedProjectIdRef.current);
+      const finalExecution = syncLiveExecution({ allowTargetRestore: false });
+      parkComposeDraft(draftId, selectedProjectIdRef.current, finalExecution);
       setActiveComposeDraftId(null);
     };
-  }, [draftId]);
+  }, [draftId, syncLiveExecution]);
+
+  // Continuously observe picker changes inside Cloudroom's NewThreadComposer (model, effort,
+  // service tier, Local/Worktree/Cloud/VPS, access level) and restore Cloud/VPS target on open.
+  useEffect(() => {
+    const container = composerWrapperRef.current;
+    if (!container || typeof window === "undefined") return undefined;
+
+    let rafId: number | null = null;
+    const scheduleSync = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        syncLiveExecution();
+      });
+    };
+
+    syncLiveExecution();
+
+    const observer = new MutationObserver(scheduleSync);
+    observer.observe(container, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+    });
+
+    const handleUserPointerDown = () => {
+      // Never fight an explicit user click inside the composer.
+      pendingTargetRestoreRef.current = null;
+      scheduleSync();
+    };
+
+    const handlePageHide = () => {
+      const finalExecution = syncLiveExecution({ allowTargetRestore: false });
+      if (finalExecution) {
+        syncComposeDraftExecution(draftId, finalExecution);
+      }
+    };
+
+    container.addEventListener("pointerdown", handleUserPointerDown, { capture: true });
+    window.addEventListener("pagehide", handlePageHide);
+
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      observer.disconnect();
+      container.removeEventListener("pointerdown", handleUserPointerDown, { capture: true });
+      window.removeEventListener("pagehide", handlePageHide);
+    };
+  }, [draftId, syncLiveExecution]);
 
   const personalProject = useMemo(
     () => projects.find((p) => p.isPersonal) ?? null,
@@ -162,8 +320,10 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
       const existing = getDraftById(draftId);
       if (existing !== null) {
         if (existing.projectId && projectsById.has(existing.projectId)) {
+          armTargetRestore(latestExecutionRef.current);
           setSelectedProjectId(existing.projectId);
         } else if (existing.projectId === null && personalProject) {
+          armTargetRestore(latestExecutionRef.current);
           setSelectedProjectId(personalProject.id);
         }
         return;
@@ -178,7 +338,15 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
     } else if (!projectsById.has(selectedProjectId)) {
       setSelectedProjectId(regularProjects[0]?.id ?? personalProject?.id ?? null);
     }
-  }, [draftId, projects.length, projectsById, regularProjects, personalProject, selectedProjectId]);
+  }, [
+    draftId,
+    projects.length,
+    projectsById,
+    regularProjects,
+    personalProject,
+    selectedProjectId,
+    armTargetRestore,
+  ]);
 
   // Keep selectedProjectId in sync if the user changes the project picker inside Cloudroom's composer.
   const liveDraft = draftState.newThreadDrafts[draftId] ?? null;
@@ -188,19 +356,59 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
       liveDraft.projectId !== selectedProjectId &&
       projectsById.has(liveDraft.projectId)
     ) {
+      const prevIsPersonal =
+        selectedProjectId === null || projectsById.get(selectedProjectId)?.isPersonal === true;
+      const nextIsPersonal = projectsById.get(liveDraft.projectId)?.isPersonal === true;
+      const currentExec = syncLiveExecution({ allowTargetRestore: false });
+      const adapted = adaptExecutionForProjectSwitch(currentExec, {
+        fromPersonal: prevIsPersonal,
+        toPersonal: nextIsPersonal,
+      });
+      latestExecutionRef.current = adapted;
+      setSeedExecution(adapted ?? null);
+      armTargetRestore(adapted);
+      if (adapted) {
+        syncComposeDraftExecution(draftId, adapted, { replace: true });
+      }
       setSelectedProjectId(liveDraft.projectId);
       writeRememberedProjectId(liveDraft.projectId);
     }
-  }, [liveDraft?.projectId, selectedProjectId, projectsById]);
+  }, [
+    draftId,
+    liveDraft?.projectId,
+    selectedProjectId,
+    projectsById,
+    syncLiveExecution,
+    armTargetRestore,
+  ]);
 
   const activeProject = selectedProjectId ? projectsById.get(selectedProjectId) ?? null : null;
   const isNoProject = activeProject === null || activeProject.isPersonal;
   const hasDraftContent = Boolean(
     liveDraft && (liveDraft.text.trim().length > 0 || liveDraft.attachmentCount > 0),
   );
+  const composerSeedProps = useMemo(
+    () => resolveNewThreadComposerSeed(seedExecution),
+    [seedExecution],
+  );
 
   const handleChooseProject = (nextProjectId: string | null) => {
     const resolvedId = nextProjectId ?? personalProject?.id ?? null;
+    if (resolvedId !== selectedProjectId) {
+      const nextProject = resolvedId ? projectsById.get(resolvedId) ?? null : null;
+      const nextIsPersonal = nextProject === null || nextProject.isPersonal;
+      const currentExec = syncLiveExecution({ allowTargetRestore: false });
+      const adapted = adaptExecutionForProjectSwitch(currentExec, {
+        fromPersonal: isNoProject,
+        toPersonal: nextIsPersonal,
+      });
+      latestExecutionRef.current = adapted;
+      setSeedExecution(adapted ?? null);
+      armTargetRestore(adapted);
+      if (adapted) {
+        syncComposeDraftExecution(draftId, adapted, { replace: true });
+      }
+    }
     setSelectedProjectId(resolvedId);
     writeRememberedProjectId(resolvedId);
     updateComposeDraftProject(draftId, resolvedId);
@@ -208,7 +416,8 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
   };
 
   const handleStartBlankDraft = () => {
-    parkComposeDraft(draftId, selectedProjectIdRef.current);
+    const finalExecution = syncLiveExecution({ allowTargetRestore: false });
+    parkComposeDraft(draftId, selectedProjectIdRef.current, finalExecution);
     const freshId = generateDraftId();
     navigate.toPluginPanel("compose", { subPath: freshId });
   };
@@ -301,18 +510,15 @@ function T3ComposeDraftView({ draftId }: { draftId: string }) {
         </div>
 
         {/* Native Cloudroom New Thread Composer: keeps all providers, models, worktree, Local, Cloud & multi-machine pickers */}
-        <div className="w-full">
+        <div ref={composerWrapperRef} className="w-full">
           <NewThreadComposer
             key={draftId}
             draftKey={draftStorageKeyFor(draftId)}
             defaultProjectId={selectedProjectId ?? undefined}
+            {...composerSeedProps}
             focusRequest={focusSeq}
             layout="document"
-            placeholder={
-              isNoProject
-                ? "Ask anything, or start a thread without a project…"
-                : `What should we work on in ${activeProject?.name ?? "this project"}?`
-            }
+            placeholder={T3_COMPOSER_PLACEHOLDER}
             onSubmit={handleSubmit}
           />
         </div>

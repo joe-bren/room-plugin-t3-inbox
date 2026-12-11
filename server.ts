@@ -239,6 +239,7 @@ export const t3InboxRpcContract = defineRpcContract({
     input: z
       .object({
         projectId: z.string().nullable().optional(),
+        threadId: z.string().nullable().optional(),
       })
       .strict(),
     output: z.object({
@@ -685,6 +686,16 @@ export default async function plugin(room: RoomPluginApi) {
     showMacSwitcher: {
       type: "boolean",
       label: "Show Switch Mac dropdown above New thread in sidebar",
+      default: true,
+    },
+    t3MarkdownComposer: {
+      type: "boolean",
+      label: "Full T3 Markdown editor in chat box (headings, lists, --- dividers, code & strike)",
+      default: true,
+    },
+    t3StrictTriggers: {
+      type: "boolean",
+      label: "T3 prompt triggers & placeholder (@ files, $ skills only, / commands only)",
       default: true,
     },
   });
@@ -1401,9 +1412,24 @@ export default async function plugin(room: RoomPluginApi) {
         if (nameMatch?.[1]) {
           name = nameMatch[1].trim().replace(/^["']|["']$/g, "");
         }
-        const descMatch = body.match(/^description:\s*(.+)$/m);
-        if (descMatch?.[1]) {
-          description = descMatch[1].trim().replace(/^["']|["']$/g, "");
+        const descMatch = body.match(/^description:\s*(.*)$/m);
+        if (descMatch && descMatch[1] !== undefined) {
+          const inlineDesc = descMatch[1].trim();
+          if (inlineDesc === ">" || inlineDesc === "|-" || inlineDesc === ">-" || inlineDesc === "|") {
+            const after = body.slice((descMatch.index ?? 0) + descMatch[0].length);
+            const blockLines: string[] = [];
+            for (const line of after.split(/\r?\n/)) {
+              if (!line) continue;
+              if (/^[ \t]+/.test(line)) {
+                blockLines.push(line.trim());
+              } else {
+                break;
+              }
+            }
+            description = blockLines.join(" ").trim();
+          } else {
+            description = inlineDesc.replace(/^["']|["']$/g, "");
+          }
         }
       }
       if (!name) return null;
@@ -1457,8 +1483,11 @@ export default async function plugin(room: RoomPluginApi) {
     }
   };
 
-  const listInstalledSkills = async (projectId: string | null): Promise<SkillSummary[]> => {
-    const cacheKey = projectId ?? "__global__";
+  const listInstalledSkills = async (
+    projectId: string | null,
+    threadId: string | null = null,
+  ): Promise<SkillSummary[]> => {
+    const cacheKey = `${projectId ?? "__global__"}:${threadId ?? ""}`;
     const cached = skillsCache.get(cacheKey);
     const now = Date.now();
     if (cached && now - cached.fetchedAt < SKILLS_CACHE_TTL_MS) {
@@ -1466,34 +1495,53 @@ export default async function plugin(room: RoomPluginApi) {
     }
 
     const found = new Map<string, SkillSummary>();
+    const projectDirs = new Set<string>();
 
-    // 1. Project-local skills (highest priority)
-    if (projectId) {
+    // 1. Resolve workspace directory from threadId (including worktrees) and/or projectId.
+    let resolvedProjectId = projectId;
+    if (threadId) {
+      try {
+        const ws = await resolveAuthorizedThreadWorkspace(threadId);
+        if (ws?.canonicalDir) projectDirs.add(ws.canonicalDir);
+        if (!resolvedProjectId && ws?.projectId) resolvedProjectId = ws.projectId;
+      } catch {
+        // Ignore thread workspace lookup errors.
+      }
+    }
+    if (resolvedProjectId) {
       try {
         const projects = await room.sdk.projects.list({ includePersonal: false });
-        const project = projects.find((p) => p.id === projectId);
+        const project = projects.find((p) => p.id === resolvedProjectId);
         const localSource = project?.sources.find((s) => s.type === "local_path");
         if (localSource && localSource.type === "local_path" && existsSync(localSource.path)) {
-          scanSkillsDir(join(localSource.path, ".agents", "skills"), "project", found);
-          scanSkillsDir(join(localSource.path, ".claude", "skills"), "project", found);
-          scanSkillsDir(join(localSource.path, ".codex", "skills"), "project", found);
+          projectDirs.add(localSource.path);
         }
       } catch {
         // Ignore project lookup errors.
       }
     }
 
-    // 2. User skills (~/.agents/skills, ~/.claude/skills, ~/.codex/skills)
+    // Project-local skills (highest priority)
+    for (const dir of projectDirs) {
+      scanSkillsDir(join(dir, ".agents", "skills"), "project", found);
+      scanSkillsDir(join(dir, ".claude", "skills"), "project", found);
+      scanSkillsDir(join(dir, ".codex", "skills"), "project", found);
+      scanSkillsDir(join(dir, ".cloudroom", "skills"), "project", found);
+    }
+
+    // 2. User skills (~/.agents/skills, ~/.claude/skills, ~/.codex/skills, ~/.cloudroom/skills)
     const home = homedir();
     scanSkillsDir(join(home, ".agents", "skills"), "user", found);
     scanSkillsDir(join(home, ".claude", "skills"), "user", found);
     scanSkillsDir(join(home, ".codex", "skills"), "user", found);
+    scanSkillsDir(join(home, ".cloudroom", "skills"), "user", found);
 
-    // 3. Cloudroom global skills
+    // 3. Cloudroom global & built-in agent skills
     const globalDir = findLatestGlobalSkillsDir();
     if (globalDir) {
       scanSkillsDir(globalDir, "cloudroom", found);
     }
+    scanSkillsDir(join(home, ".gemini", "antigravity-cli", "builtin", "skills"), "cloudroom", found);
 
     const skills = Array.from(found.values()).sort((a, b) => a.name.localeCompare(b.name));
     skillsCache.set(cacheKey, { skills, fetchedAt: now });
@@ -1526,8 +1574,8 @@ export default async function plugin(room: RoomPluginApi) {
       return { lifecycle: readAllLifecycle() };
     },
 
-    async listSkills({ projectId }) {
-      const skills = await listInstalledSkills(projectId ?? null);
+    async listSkills({ projectId, threadId }) {
+      const skills = await listInstalledSkills(projectId ?? null, threadId ?? null);
       return { skills };
     },
 

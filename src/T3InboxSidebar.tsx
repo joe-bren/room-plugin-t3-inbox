@@ -26,6 +26,7 @@ import {
   SETTLED_PAGE_COUNT,
   threadDisplayTitle,
 } from "./inbox-model";
+import { SidebarDirectorSlot } from "./DirectorSlot";
 import { IssueDialog } from "./IssueDialog";
 import { SidebarMacSwitcher } from "./MacSwitcher";
 import { ProjectIconPickerDialog, ProjectMark } from "./project-icon";
@@ -78,7 +79,7 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
   useHideCloudroomSideChatButton(settingsValues?.showThreadDetailsCard !== false);
 
   const [scope, setScope] = useState<string>(ALL_PROJECTS);
-  const [workingExpanded, setWorkingExpanded] = useState(true);
+  const [workingExpanded, setWorkingExpanded] = useState(false);
   const [snoozedExpanded, setSnoozedExpanded] = useState(false);
   const [settledExpanded, setSettledExpanded] = useState(false);
   const [settledLimit, setSettledLimit] = useState(SETTLED_INITIAL_COUNT);
@@ -383,6 +384,9 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     <div className="flex h-full min-h-0 flex-1 flex-col">
       {/* Top-left Switch Mac dropdown (portaled right above Cloudroom's "New thread" button) */}
       <SidebarMacSwitcher enabled={showMacSwitcher} />
+
+      {/* Keep Cloudroom's Director plugin button visible directly beneath the Loops button */}
+      <SidebarDirectorSlot />
 
       {/* STICKY TOP: All Projects scope selector + T3 New Blank Thread + T3 Add Project (+) */}
       <div className="sticky top-0 z-10 flex shrink-0 items-center gap-1 bg-sidebar px-2 pb-1.5 pt-0.5">

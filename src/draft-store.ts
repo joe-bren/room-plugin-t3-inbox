@@ -13,6 +13,12 @@
 //   re-renders in unrelated sidebar rows.
 import { useSyncExternalStore } from "react";
 import type { PluginComposerApi } from "@cloudroom-dev/plugin-sdk/app";
+import {
+  areExecutionStatesEqual,
+  mergeExecutionState,
+  sanitizeSavedDraftExecutionState,
+  type SavedDraftExecutionState,
+} from "./composer-execution.ts";
 
 export type CompatComposerHandle = PluginComposerApi & {
   setText?: (text: string) => void;
@@ -28,6 +34,8 @@ export interface SavedNewThreadDraft {
   listed: boolean;
   createdAt: number;
   updatedAt: number;
+  /** Saved provider, model, effort, service tier, access mode, and Local/Cloud/Worktree selection. */
+  execution?: SavedDraftExecutionState;
 }
 
 export interface SavedThreadDraftPreview {
@@ -60,6 +68,7 @@ let persistTimer: ReturnType<typeof setTimeout> | null = null;
 // Retained composer handles (off-screen writes still persist in Cloudroom).
 let rootNewThreadHandle: CompatComposerHandle | null = null;
 const composeDraftHandles = new Map<string, CompatComposerHandle>();
+const pendingExecutionByDraftId = new Map<string, SavedDraftExecutionState>();
 const threadHandles = new Map<string, CompatComposerHandle>();
 
 function loadTombstones(): Set<string> {
@@ -253,6 +262,7 @@ export function loadInitialState(): DraftStoreState {
           if (!live) continue;
           // Preserve `listed: false` when reloading the exact brand-new draft URL.
           const isUnlistedCurrentRoute = entry.listed === false && routeDraftId === id;
+          const execution = sanitizeSavedDraftExecutionState(entry.execution);
           newThreadDrafts[id] = {
             id,
             projectId: typeof entry.projectId === "string" ? entry.projectId : null,
@@ -261,6 +271,7 @@ export function loadInitialState(): DraftStoreState {
             listed: !isUnlistedCurrentRoute,
             createdAt: typeof entry.createdAt === "number" ? entry.createdAt : Date.now(),
             updatedAt: typeof entry.updatedAt === "number" ? entry.updatedAt : Date.now(),
+            ...(execution ? { execution } : {}),
           };
         }
       }
@@ -405,6 +416,7 @@ export function syncComposeDraft(input: {
   projectId: string | null;
   text: string;
   attachmentCount: number;
+  execution?: SavedDraftExecutionState;
   allowEmptyDelete?: boolean;
   allowProjectOverwrite?: boolean;
   handle?: CompatComposerHandle | null;
@@ -412,6 +424,15 @@ export function syncComposeDraft(input: {
   if (tombstonedDraftIds.has(input.draftId)) return;
   if (input.handle) {
     composeDraftHandles.set(input.draftId, input.handle);
+  }
+  if (input.execution) {
+    const mergedPending = mergeExecutionState(
+      pendingExecutionByDraftId.get(input.draftId),
+      input.execution,
+    );
+    if (mergedPending) {
+      pendingExecutionByDraftId.set(input.draftId, mergedPending);
+    }
   }
 
   const hasContent = input.text.trim().length > 0 || input.attachmentCount > 0;
@@ -451,11 +472,17 @@ export function syncComposeDraft(input: {
       ? existing.projectId
       : input.projectId ?? existing?.projectId ?? null;
 
+  const nextExecution = mergeExecutionState(
+    mergeExecutionState(existing?.execution, pendingExecutionByDraftId.get(input.draftId)),
+    input.execution,
+  );
+
   if (
     existing &&
     existing.text === input.text &&
     existing.projectId === nextProjectId &&
-    existing.attachmentCount === input.attachmentCount
+    existing.attachmentCount === input.attachmentCount &&
+    areExecutionStatesEqual(existing.execution, nextExecution)
   ) {
     return;
   }
@@ -473,6 +500,47 @@ export function syncComposeDraft(input: {
         listed: existing?.listed ?? false,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
+        ...(nextExecution ? { execution: nextExecution } : {}),
+      },
+    },
+  };
+  schedulePersist();
+  emit();
+}
+
+/** Update saved execution/picker state (model, effort, cloud/local, access) for a T3 Compose draft. */
+export function syncComposeDraftExecution(
+  draftId: string,
+  execution: SavedDraftExecutionState | undefined,
+  options?: { replace?: boolean },
+) {
+  if (!execution || tombstonedDraftIds.has(draftId)) return;
+  const sanitized = sanitizeSavedDraftExecutionState(execution);
+  if (!sanitized) return;
+
+  const nextPending = options?.replace
+    ? sanitized
+    : mergeExecutionState(pendingExecutionByDraftId.get(draftId), sanitized);
+  if (nextPending) {
+    pendingExecutionByDraftId.set(draftId, nextPending);
+  }
+
+  const existing = state.newThreadDrafts[draftId];
+  if (!existing) return;
+
+  const nextExecution = options?.replace
+    ? sanitized
+    : mergeExecutionState(existing.execution, sanitized);
+  if (areExecutionStatesEqual(existing.execution, nextExecution)) return;
+
+  state = {
+    ...state,
+    newThreadDrafts: {
+      ...state.newThreadDrafts,
+      [draftId]: {
+        ...existing,
+        ...(nextExecution ? { execution: nextExecution } : {}),
+        updatedAt: Date.now(),
       },
     },
   };
@@ -501,7 +569,11 @@ export function updateComposeDraftProject(draftId: string, projectId: string | n
  * Trusts the live composer handle even when empty (so clearing & leaving within 250ms
  * never resurrects stale text from Cloudroom's debounced localStorage!).
  */
-export function parkComposeDraft(draftId: string, fallbackProjectId?: string | null) {
+export function parkComposeDraft(
+  draftId: string,
+  fallbackProjectId?: string | null,
+  fallbackExecution?: SavedDraftExecutionState | null,
+) {
   if (tombstonedDraftIds.has(draftId)) return;
 
   const existing = state.newThreadDrafts[draftId];
@@ -525,6 +597,7 @@ export function parkComposeDraft(draftId: string, fallbackProjectId?: string | n
   const hasContent = text.trim().length > 0 || attachmentCount > 0;
   if (!hasContent) {
     composeDraftHandles.delete(draftId);
+    pendingExecutionByDraftId.delete(draftId);
     if (typeof window !== "undefined") {
       try {
         // Clear underlying Cloudroom promptbox key too so a cleared draft left within
@@ -544,6 +617,10 @@ export function parkComposeDraft(draftId: string, fallbackProjectId?: string | n
     return;
   }
 
+  const mergedExecution = mergeExecutionState(
+    mergeExecutionState(existing?.execution, pendingExecutionByDraftId.get(draftId)),
+    fallbackExecution ?? undefined,
+  );
   const now = Date.now();
   state = {
     ...state,
@@ -557,6 +634,7 @@ export function parkComposeDraft(draftId: string, fallbackProjectId?: string | n
         listed: true,
         createdAt: existing?.createdAt ?? now,
         updatedAt: now,
+        ...(mergedExecution ? { execution: mergedExecution } : {}),
       },
     },
   };
@@ -568,6 +646,7 @@ export function parkComposeDraft(draftId: string, fallbackProjectId?: string | n
 export function completeComposeDraftOnSubmit(draftId: string) {
   addTombstone(draftId);
   composeDraftHandles.delete(draftId);
+  pendingExecutionByDraftId.delete(draftId);
   if (typeof window !== "undefined") {
     try {
       window.localStorage.removeItem(cloudroomPluginDraftLocalStorageKey(draftId));
@@ -589,6 +668,7 @@ export function completeComposeDraftOnSubmit(draftId: string) {
 /** Discard a yellow draft card (from hover X or context menu). */
 export function discardNewThreadDraft(draftId: string) {
   addTombstone(draftId);
+  pendingExecutionByDraftId.delete(draftId);
   const handle = composeDraftHandles.get(draftId);
   if (handle) {
     clearComposerSafely(handle);
@@ -793,6 +873,7 @@ export function _resetDraftStoreForTests() {
   tombstonedDraftIds.clear();
   rootNewThreadHandle = null;
   composeDraftHandles.clear();
+  pendingExecutionByDraftId.clear();
   threadHandles.clear();
   if (persistTimer !== null) {
     clearTimeout(persistTimer);

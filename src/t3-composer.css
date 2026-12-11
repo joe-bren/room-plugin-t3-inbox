@@ -1,0 +1,190 @@
+/* T3 Code Composer Markdown visuals & exact placeholder for Cloudroom.
+   Scoped via documentElement attributes so toggling plugin settings or unloading cleanly reverts. */
+
+/* 1. Exact T3 Code placeholder across all editable Cloudroom composers */
+html[data-t3-strict-triggers="true"]
+  .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])
+  p.is-editor-empty:first-child::before {
+  content: "Ask anything. @ files, $ skills, / commands" !important;
+}
+
+/* 2. Horizontal divider rule (`---`, `***`, `___`) rendered as a full-width T3 hairline */
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  p:has(> .t3-md-hr) {
+  position: relative;
+  margin-top: 0.45rem !important;
+  margin-bottom: 0.45rem !important;
+  line-height: 1.25;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  p:has(> .t3-md-hr)::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1px;
+  background-color: var(--border);
+  pointer-events: none;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-hr {
+  color: transparent;
+  caret-color: var(--foreground);
+  user-select: text;
+}
+
+/* 3. Strikethrough (`~~text~~`) with subtle muted delimiters */
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-strike {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.25px;
+  color: var(--muted-foreground);
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-strike-delim {
+  opacity: 0.32;
+  font-size: 0.8em;
+}
+
+/* 4. Fenced code blocks (```lang ... ```) */
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  p:has(> .t3-md-code-fence),
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  p:has(> .t3-md-code-block-line) {
+  background-color: var(--muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 0.84em;
+  line-height: 1.55;
+  padding-left: 0.65rem;
+  padding-right: 0.65rem;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-code-fence {
+  color: var(--muted-foreground);
+  opacity: 0.65;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-code-block-line {
+  color: var(--foreground);
+}
+
+/* 5. Task list checkboxes (`[ ]` and `[x]`) */
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-task-unchecked,
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-task-checked {
+  display: inline-block;
+  border-radius: 4px;
+  padding: 0 0.25rem;
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 0.8em;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-task-unchecked {
+  background-color: var(--muted);
+  color: var(--muted-foreground);
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  .t3-md-task-checked {
+  background-color: var(--accent);
+  color: var(--primary);
+}
+
+/* 6. Polished T3 Markdown typography for native TipTap headings, nested lists & blockquotes */
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  h1 {
+  font-size: 1.25rem;
+  line-height: 1.35;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  margin-top: 0.35rem;
+  margin-bottom: 0.2rem;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  h2 {
+  font-size: 1.075rem;
+  line-height: 1.4;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+  margin-top: 0.3rem;
+  margin-bottom: 0.15rem;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  h3 {
+  font-size: 0.95rem;
+  line-height: 1.45;
+  font-weight: 600;
+  margin-top: 0.25rem;
+  margin-bottom: 0.1rem;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  ul {
+  list-style-type: disc;
+  padding-left: 1.35rem;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  ul ul {
+  list-style-type: circle;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  ul ul ul {
+  list-style-type: square;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  ol {
+  list-style-type: decimal;
+  padding-left: 1.45rem;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  li {
+  margin-top: 0.1rem;
+  margin-bottom: 0.1rem;
+}
+
+html[data-t3-markdown-composer="true"]
+  .ProseMirror[data-cloudroom-composer]
+  blockquote {
+  border-left-width: 2.5px;
+  padding-left: 0.75rem;
+  margin-top: 0.3rem;
+  margin-bottom: 0.3rem;
+  font-style: normal;
+}

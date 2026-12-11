@@ -1,9 +1,12 @@
-// room-plugin-t3-inbox frontend entry — 1-to-1 T3 Code Inbox Sidebar & Compose Page for Cloudroom.
+// room-plugin-t3-inbox frontend entry — 1-to-1 T3 Code Inbox Sidebar, Compose Page & Rich Markdown Editor for Cloudroom.
 import { definePluginApp } from "@cloudroom-dev/plugin-sdk/app";
+import "./src/t3-composer.css";
 import { DollarSkillPopup } from "./src/DollarSkillPopup";
 import { DraftObserverBanner } from "./src/DraftObserver";
 import { ParentThreadChip } from "./src/HeaderChips";
 import { ProjectIconsSettingsSection } from "./src/SettingsSection";
+import { mountT3ComposerEnhancer } from "./src/t3-composer-enhancer";
+import { T3_MARKDOWN_RICH_TEXT_EFFECTS } from "./src/t3-composer-markdown";
 import { T3ComposePage } from "./src/T3ComposePage";
 import { ThreadDetailsFloat } from "./src/ThreadDetailsFloat";
 import {
@@ -13,6 +16,14 @@ import {
 } from "./src/T3InboxSidebar";
 
 export default definePluginApp((app) => {
+  // Trusted composer enhancer: auto-enables Cloudroom's TipTap rich-text Markdown mode,
+  // adds `---` horizontal rule split behavior, sets the exact T3 placeholder, and strips
+  // skills from `/` so `/` is commands-only while `$` owns all skills.
+  app.contentScripts.register({
+    id: "t3-composer-enhancer",
+    mount: mountT3ComposerEnhancer,
+  });
+
   app.slots.experimental_threadList({
     id: "t3-inbox",
     title: "T3 Inbox",
@@ -31,7 +42,7 @@ export default definePluginApp((app) => {
     component: T3ComposePage,
   });
 
-  // Invisible composer observer + T3 `$` skills-only autocomplete popup on ["new-thread", "thread"].
+  // Invisible composer observer on ["new-thread", "thread"].
   app.composer.customize({
     id: "t3-draft-tracker",
     scopes: ["new-thread", "thread"],
@@ -41,12 +52,23 @@ export default definePluginApp((app) => {
         chrome: "bare",
         component: DraftObserverBanner,
       },
+    ],
+  });
+
+  // T3 `$` skills-only popup + Markdown visual decorations (`---` dividers, `~~strikethrough~~`,
+  // fenced code blocks, and task checkboxes) applied across all Cloudroom composers.
+  app.composer.customize({
+    id: "t3-markdown-visuals",
+    banners: [
       {
         id: "dollar-skills",
         chrome: "bare",
         component: DollarSkillPopup,
       },
     ],
+    richText: {
+      effects: [...T3_MARKDOWN_RICH_TEXT_EFFECTS],
+    },
   });
 
   // Command palette entries for T3 New Thread & T3 Add Project.

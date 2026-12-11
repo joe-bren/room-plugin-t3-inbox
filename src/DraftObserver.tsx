@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useComposer } from "@cloudroom-dev/plugin-sdk/app";
+import { extractExecutionStateFromSdkSelection } from "./composer-execution";
 import {
   extractDraftIdFromComposerKey,
   flushDraftStorageNow,
@@ -38,6 +39,7 @@ export function DraftObserverBanner() {
   const attachmentCount = composer.attachmentCount ?? 0;
   const isSubmitting = composer.isSubmitting === true;
   const composerKey = composer.key ?? "";
+  const sdkSelection = composer.selection ?? null;
 
   const keyDraftId = extractDraftIdFromComposerKey(composerKey);
   const composeDraftId =
@@ -119,6 +121,7 @@ export function DraftObserverBanner() {
           projectId,
           text,
           attachmentCount,
+          execution: extractExecutionStateFromSdkSelection(sdkSelection),
           allowEmptyDelete: sawNonEmptyForDraftRef.current === composeDraftId,
           allowProjectOverwrite,
           handle: composer,
@@ -140,7 +143,17 @@ export function DraftObserverBanner() {
         handle: composer,
       });
     }
-  }, [composer, scopeKind, composeDraftId, projectId, threadId, text, attachmentCount, isSubmitting]);
+  }, [
+    composer,
+    scopeKind,
+    composeDraftId,
+    projectId,
+    threadId,
+    text,
+    attachmentCount,
+    isSubmitting,
+    sdkSelection,
+  ]);
 
   return null;
 }

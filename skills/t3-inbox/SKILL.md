@@ -29,3 +29,5 @@ Configure in Settings → Plugins → T3 Inbox or via `room-cli plugin config t3
 - `autoSettleOnPrMerge` (default `true`): automatically settle a thread when its linked PR merges.
 - `defaultProjectsRoot` (default `""`): default parent directory for T3 Add Project (`New project` and `Git / GitHub` clone).
 - `replaceDefaultNewThread` (default `true`): intercept `Cmd+N`, Cloudroom's sidebar New thread button, and `/` to open the T3 New Thread page with isolated multi-drafts.
+- `t3MarkdownComposer` (default `true`): auto-enable rich Markdown visuals in every chat composer (headings, `- ` bullet lists, `1. ` numbered lists, `---` horizontal divider lines, `~~strikethrough~~`, fenced code blocks, task checkboxes, and blockquotes).
+- `t3StrictTriggers` (default `true`): show the T3 prompt placeholder (`Ask anything. @ files, $ skills, / commands`), keep `/` strictly for commands, and route all skills exclusively to `$`.

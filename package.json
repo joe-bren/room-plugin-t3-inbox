@@ -1,6 +1,6 @@
 {
   "name": "room-plugin-t3-inbox",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "type": "module",
   "description": "1-to-1 T3 Code inbox sidebar for Cloudroom: project icons/emojis/favicons, yellow unfinished draft cards, collapsible Working section, Snooze popup & context menu, PRs & linked issues, subagent popovers, Local/Cloud machine badges, and Settled threads at the bottom.",
   "license": "MIT",

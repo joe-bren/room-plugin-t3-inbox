@@ -1,11 +1,32 @@
 /* T3 Code Composer Markdown visuals & exact placeholder for Cloudroom.
    Scoped via documentElement attributes so toggling plugin settings or unloading cleanly reverts. */
 
-/* 1. Exact T3 Code placeholder across all editable Cloudroom composers */
+/* 1. Exact T3 Code placeholder across editable Cloudroom composers.
+      Scoped to Cloudroom's generic default placeholders so status messages and ghostText
+      suggestions ("Tab to accept") are never clobbered. */
 html[data-t3-strict-triggers="true"]
-  .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])
+  .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])[data-placeholder="Ask Cloudroom"]
+  p.is-editor-empty:first-child::before,
+html[data-t3-strict-triggers="true"]
+  .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])[data-placeholder="Build anything..."]
+  p.is-editor-empty:first-child::before,
+html[data-t3-strict-triggers="true"]
+  .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])[data-placeholder="Ask anything. @ to mention files, folders, or sections"]
   p.is-editor-empty:first-child::before {
   content: "Ask anything. @ files, $ skills, / commands" !important;
+}
+
+/* Hide Cloudroom's "@ to tag an Agent" overlay whenever we replace its generic placeholder,
+   so the two placeholder strings never stack on top of each other. Ghost-text suggestions
+   use a different data-placeholder and keep their "Tab to accept" hint visible. */
+html[data-t3-strict-triggers="true"]
+  [data-promptbox-editor-scroll]:has(
+    .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])[data-placeholder="Ask Cloudroom"],
+    .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])[data-placeholder="Build anything..."],
+    .ProseMirror[data-cloudroom-composer]:not([aria-readonly="true"])[data-placeholder="Ask anything. @ to mention files, folders, or sections"]
+  )
+  > [data-promptbox-placeholder-hint] {
+  display: none !important;
 }
 
 /* 2. Horizontal divider rule (`---`, `***`, `___`) rendered as a full-width T3 hairline */

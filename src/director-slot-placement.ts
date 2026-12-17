@@ -114,7 +114,6 @@ function isInsideCustomizeMode<E extends SlotElementLike<E, N>, N>(node: E): boo
 function isLoopsRowByText<E extends SlotElementLike<E, N>, N>(row: E): boolean {
   if (
     row.hasAttribute(T3_DIRECTOR_SLOT_ATTR) ||
-    row.hasAttribute("data-t3-mac-switcher-slot") ||
     row.getAttribute("data-testid") === "sidebar-navigation-more-row"
   ) {
     return false;

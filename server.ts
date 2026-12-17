@@ -683,11 +683,6 @@ export default async function plugin(room: RoomPluginApi) {
       label: "Show floating T3 Thread Details card in wide chat panes",
       default: true,
     },
-    showMacSwitcher: {
-      type: "boolean",
-      label: "Show Switch Mac dropdown above New thread in sidebar",
-      default: true,
-    },
     t3MarkdownComposer: {
       type: "boolean",
       label: "Full T3 Markdown editor in chat box (headings, lists, --- dividers, code & strike)",

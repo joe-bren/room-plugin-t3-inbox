@@ -28,7 +28,6 @@ import {
 } from "./inbox-model";
 import { SidebarDirectorSlot } from "./DirectorSlot";
 import { IssueDialog } from "./IssueDialog";
-import { SidebarMacSwitcher } from "./MacSwitcher";
 import { ProjectIconPickerDialog, ProjectMark } from "./project-icon";
 import { CustomSnoozeDialog } from "./SnoozeControls";
 import { useHideCloudroomSideChatButton } from "./ThreadDetailsFloat";
@@ -75,7 +74,6 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
     typeof settingsValues?.autoSettleHours === "number" ? settingsValues.autoSettleHours : 72;
   const autoSettleOnPrMerge = settingsValues?.autoSettleOnPrMerge !== false;
   const replaceDefaultNewThread = settingsValues?.replaceDefaultNewThread !== false;
-  const showMacSwitcher = settingsValues?.showMacSwitcher !== false;
   useHideCloudroomSideChatButton(settingsValues?.showThreadDetailsCard !== false);
 
   const [scope, setScope] = useState<string>(ALL_PROJECTS);
@@ -382,9 +380,6 @@ export function T3InboxSidebar({ activeThreadId, onNavigate }: PluginThreadListP
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
-      {/* Top-left Switch Mac dropdown (portaled right above Cloudroom's "New thread" button) */}
-      <SidebarMacSwitcher enabled={showMacSwitcher} />
-
       {/* Keep Cloudroom's Director plugin button visible directly beneath the Loops button */}
       <SidebarDirectorSlot />
 
